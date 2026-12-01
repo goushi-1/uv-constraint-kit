@@ -230,17 +230,26 @@ def _optimize_islands(context, obj, face_indices, fix_boundary=False, parameters
     iterations, step = _relax_settings(context)
     method, margin = _unwrap_settings(context)
 
-    bm = bmesh.from_edit_mesh(obj.data)
-    core.prepare_bm(bm)
-    uvl = bm.loops.layers.uv.active
-    if uvl is None:
-        if _topo_box:
-            _topo_box.clear()
-        return 0, 0, {}
-    positions = core.constrained_loops(bm, only_faces=face_indices)
-    # `bpy.ops.uv.unwrap` rebuilds the edit mesh, so no BMesh handle may be
-    # alive across the call below.
-    del bm, uvl
+    reused_topo = (_topo_box[0][0] if _topo_box
+                   and getattr(_topo_box[0][0].bm, 'is_valid', False)
+                   and _topo_box[0][1] == obj.data.as_pointer()
+                   and getattr(obj.data.uv_layers.active, 'name', None) == _topo_box[0][2]
+                   else None)
+    if reused_topo is not None:
+        positions = core.constrained_loops(reused_topo.bm, only_faces=face_indices, _topo=reused_topo)
+        del reused_topo
+    else:
+        bm = bmesh.from_edit_mesh(obj.data)
+        core.prepare_bm(bm)
+        uvl = bm.loops.layers.uv.active
+        if uvl is None:
+            if _topo_box:
+                _topo_box.clear()
+            return 0, 0, {}
+        positions = core.constrained_loops(bm, only_faces=face_indices)
+        # `bpy.ops.uv.unwrap` rebuilds the edit mesh, so no BMesh handle may be
+        # alive across the call below.
+        del bm, uvl
 
     from . import shape_constraints
     with shape_constraints.preserve(obj,face_indices) as shapes:
@@ -260,7 +269,7 @@ def _optimize_islands(context, obj, face_indices, fix_boundary=False, parameters
     return result
 
 
-def _solve_and_record(context, obj, faces, fix_boundary=False, parameters=None, *, _topo_box=None):
+def _solve_and_record(context, obj, faces, fix_boundary=False, parameters=None, *, _topo_box=None, _marks_stored=False):
     """Shared solve body; the calling operator owns its single undo step."""
     started = perf_counter()
     stats = None
@@ -274,8 +283,16 @@ def _solve_and_record(context, obj, faces, fix_boundary=False, parameters=None, 
             _set_last_optimize_result(obj, "REJECTED", _rejection_reason(stats),
                                       stats.get("solver"), health.get("max_deviation"))
         else:
-            # Native refinement may rebuild the edit mesh; mirror from fresh handles.
-            core.store_constraints_from_object(obj)
+            # Native refinement may rebuild the edit mesh; mirror from fresh handles
+            # unless marks were already stored in this undo step and no native unwrap ran.
+            rec = stats.get("input_recovery") or {}
+            native_unwrapped = (
+                bool((parameters or {}).get("fill_holes"))
+                or any(r.get("method") not in ("LOCAL", "TUTTE", "METRIC") for r in rec.get("repaired", ()))
+                or bool(rec.get("failed"))
+            )
+            if not _marks_stored or native_unwrapped:
+                core.store_constraints_from_object(obj)
             core.invalidate_stats_cache()
             flips = health.get("new_flips", flips)
             status = "SKIPPED" if stats.get("skipped") else "COMPLETED_LIMITED" if health.get('constraints_limited') else (
@@ -326,7 +343,7 @@ def _auto_optimize_edges(context, fix_boundary, positions, parameters=None):
         _, _, stats = _solve_and_record(
             context, obj, faces, fix_boundary,
             parameters=dict(parameters or {}, respect_uv_selection=False),
-            _topo_box=topo_box)
+            _topo_box=topo_box, _marks_stored=True)
     except Exception:
         return {'CANCELLED'}
     finally:
@@ -353,19 +370,21 @@ def _apply_constraint_edit(context, positions, kind, shape_positions=()):
                      int(loops[p][groups]) if had_groups else 0) for p in positions]
         mirrors = {store: list(obj[store]) if store in obj else None
                    for store in (core.CONSTRAINT_STORE, core.ALIGNED_GROUP_STORE)}
-        del bm, loops, layer, groups
+        can_reuse_loops = had_layer and (kind != C_ALIGNED or had_groups)
+        reused_loops = loops if can_reuse_loops else None
+        del loops, layer, groups
+        if not can_reuse_loops:
+            del bm
         try:
-            bm = bmesh.from_edit_mesh(obj.data)
+            if not can_reuse_loops:
+                bm = bmesh.from_edit_mesh(obj.data)
             try:
-                core.write_constraint_marks(bm, positions, kind, _loop_count=loop_count)
+                core.write_constraint_marks(bm, positions, kind, _loop_count=loop_count, _loops=reused_loops)
+                core.store_constraints(obj, bm, _loops=reused_loops)
             finally:
+                reused_loops = None
                 del bm
-            bmesh.update_edit_mesh(obj.data)
-            bm = bmesh.from_edit_mesh(obj.data)
-            try:
-                core.store_constraints(obj, bm)
-            finally:
-                del bm
+            bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
         except BaseException as error:
             # Completed failing callees can retain element wrappers in traceback
             # locals. Keep their traceback locations, release those wrappers.

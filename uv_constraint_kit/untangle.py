@@ -5,10 +5,22 @@ import math
 import numpy as np
 
 
+def _chart_positions_array(topo, chart):
+    raw = chart['positions']
+    if isinstance(raw, np.ndarray) and raw.dtype == np.int64:
+        return raw
+    if (hasattr(topo, '_triangle_arrays') and hasattr(topo, 'bm')
+            and len(chart['faces']) == len(topo.bm.faces)):
+        tri_loops = topo._triangle_arrays()[1]
+        if len(raw) == len(tri_loops):
+            return tri_loops
+    return np.asarray(raw, dtype=np.int64)
+
+
 def fold_seed(topo, chart, held):
     """Repair sparse inverted vertex stars without moving held/outside UVs."""
-    groups = np.asarray(topo.loop_to_vgroup, dtype=np.int64)
-    triangles = groups[np.asarray(chart['positions'], dtype=np.int64)]
+    groups = topo._vgroup_array() if hasattr(topo, '_vgroup_array') else np.asarray(topo.loop_to_vgroup, dtype=np.int64)
+    triangles = groups[_chart_positions_array(topo, chart)]
     uv = np.asarray(topo.initial_uv, dtype=float).copy()
     sign = chart['sign']
 
@@ -85,8 +97,10 @@ def fold_seed(topo, chart, held):
         bad = np.flatnonzero(crosses(np.arange(len(triangles))) <= 2e-14)
         if not len(bad):
             result = np.asarray(topo.initial_uv, dtype=float).copy()
-            for group in changed:
-                result[topo.vgroup_loops[group]] = uv[group]
+            if changed:
+                changed_arr = np.fromiter(changed, dtype=np.int64, count=len(changed))
+                mask = np.isin(groups, changed_arr)
+                result[mask] = uv[groups[mask]]
             return result
         if not progress:
             break
@@ -178,20 +192,22 @@ def repair_contacts(uv, triangles, face_ids, locked, engine, sign=1, max_pairs=8
             sign not in (-1, 1) or int(max_pairs) < 0):
         return None
     work = uv.copy()
-    initial_triangles = work[triangles]
-    edges = initial_triangles[:, 1:] - initial_triangles[:, :1]
+    tri_uv = np.ascontiguousarray(work[triangles], dtype=np.float64)
+    edges = tri_uv[:, 1:] - tri_uv[:, :1]
     signed = sign * (edges[:, 0, 0] * edges[:, 1, 1] - edges[:, 0, 1] * edges[:, 1, 0])
-    del initial_triangles, edges
+    del edges
     if np.any(~np.isfinite(signed)) or np.any(signed <= 2e-14):
         return None
     if _diag is not None:
         _diag['folds_ok'] = True
 
-    # Vertex-to-triangle incidence depends only on the triangle indices
-    # and can be reused when subsequent witnesses touch the same vertex.
+    # Build vertex->triangle CSR once on demand only if a witness is found;
+    # update tri_uv incrementally for the single moved vertex each round.
+    incident_csr = None
     incident = {}
+    pair_hits = {}
     for round_index in range(int(max_pairs) + 1):
-        witness = engine.self_overlap_witness(work[triangles], face_ids)
+        witness = engine.self_overlap_witness(tri_uv, face_ids)
         if witness is None:
             return None
         if witness[0] == 0:
@@ -201,17 +217,37 @@ def repair_contacts(uv, triangles, face_ids, locked, engine, sign=1, max_pairs=8
         first, second = int(witness[1]), int(witness[2])
         if not (0 <= first < len(triangles) and 0 <= second < len(triangles) and first != second):
             return None
+        pair_key = (first, second) if first < second else (second, first)
+        pair_hits[pair_key] = pair_hits.get(pair_key, 0) + 1
+        if pair_hits[pair_key] >= 2:
+            # Repeated witness on the same pair means 1-ring vertex moves cannot
+            # clear this overlap cluster; hand off immediately to global recovery.
+            return None
         old_area = _pair_area(engine, work, triangles, first, second)
         if old_area is None:
             return None
+        if incident_csr is None:
+            nv_loc = len(work)
+            flat_v = triangles.ravel()
+            order = np.argsort(flat_v, kind='mergesort')
+            counts = np.bincount(flat_v, minlength=nv_loc)
+            offsets = np.empty(nv_loc + 1, dtype=np.int64)
+            offsets[0] = 0
+            np.cumsum(counts, out=offsets[1:])
+            incident_csr = (offsets, order // 3, order % 3)
 
         witness_groups = sorted(set(map(int, triangles[first])) | set(map(int, triangles[second])))
         best = None
+        offsets_csr, tri_csr, corner_csr = incident_csr
         for group in witness_groups:
             if group in locked:
                 continue
             if group not in incident:
-                incident[group] = np.flatnonzero(np.any(triangles == group, axis=1)).tolist()
+                lo, hi = int(offsets_csr[group]), int(offsets_csr[group + 1])
+                raw_t = tri_csr[lo:hi]
+                # Deduplicate if degenerate triangle repeats vertex
+                incident[group] = (raw_t.tolist() if len(raw_t) <= 1 or np.all(raw_t[1:] != raw_t[:-1])
+                                   else np.unique(raw_t).tolist())
             star = incident[group]
             kernel = _star_kernel(work, triangles, star, group, sign)
             if not kernel:
@@ -263,30 +299,45 @@ def repair_contacts(uv, triangles, face_ids, locked, engine, sign=1, max_pairs=8
         if group in locked:
             return None
         work[group] = candidate
+        lo, hi = int(offsets_csr[group]), int(offsets_csr[group + 1])
+        tri_uv[tri_csr[lo:hi], corner_csr[lo:hi]] = candidate
     return None
 
 
 def feasible_seed(topo, chart, held, engine, *, _diag=None):
     """Build a compact contact repair from a local fold seed; return corner UVs."""
-    raw = fold_seed(topo, chart, held)
+    raw = None if chart.get('has_folds') is False else fold_seed(topo, chart, held)
     raw = np.asarray(topo.initial_uv if raw is None else raw, dtype=float).copy()
     chart_faces = set(chart['faces'])
-    positions = np.asarray(chart['positions'], dtype=np.int64)
+    positions = _chart_positions_array(topo, chart)
     if positions.ndim != 2 or positions.shape[1:] != (3,) or not len(positions):
         return None
 
-    loop_groups = np.asarray(topo.loop_to_vgroup, dtype=np.int64)
+    loop_groups = topo._vgroup_array() if hasattr(topo, '_vgroup_array') else np.asarray(topo.loop_to_vgroup, dtype=np.int64)
     triangle_groups = loop_groups[positions]
-    unique_groups = np.unique(triangle_groups)
+    nl = len(loop_groups)
+    g_min = int(triangle_groups.min())
+    g_max = int(triangle_groups.max())
+    if g_min >= 0 and g_max < nl:
+        seen_g = np.zeros(nl, dtype=np.bool_)
+        seen_g[triangle_groups.ravel()] = True
+        unique_groups = np.flatnonzero(seen_g).astype(np.int64, copy=False)
+        lut = np.full(nl, -1, dtype=np.int32)
+        lut[unique_groups] = np.arange(len(unique_groups), dtype=np.int32)
+        triangles = lut[triangle_groups].astype(np.int64, copy=False)
+    else:
+        lut = None
+        unique_groups = np.unique(triangle_groups)
+        if not len(unique_groups):
+            return None
+        triangles = np.searchsorted(unique_groups, triangle_groups).astype(np.int64, copy=False)
     if not len(unique_groups):
         return None
-    group_index = {int(group): i for i, group in enumerate(unique_groups)}
-    triangles = np.searchsorted(unique_groups, triangle_groups).astype(np.int64, copy=False)
     loop_faces = np.asarray(topo.loop_faces, dtype=np.int64)
     face_ids = loop_faces[positions[:, 0]]
-    representatives = (topo._vgroup_first_positions(unique_groups).tolist()
+    representatives = (topo._vgroup_first_positions(unique_groups)
                        if hasattr(topo, '_vgroup_first_positions')
-                       else [topo.vgroup_loops[int(group)][0] for group in unique_groups])
+                       else np.asarray([topo.vgroup_loops[int(group)][0] for group in unique_groups], dtype=np.int64))
     compact_uv = raw[representatives]
     if len(chart_faces) == len(topo.bm.faces):
         outside_groups = set()
@@ -294,14 +345,99 @@ def feasible_seed(topo, chart, held, engine, *, _diag=None):
         outside = ~np.isin(loop_faces, sorted(chart_faces))
         outside_groups = set(map(int, loop_groups[outside]))
     locked_groups = {int(group) for group in held} | outside_groups
-    locked = {group_index[group] for group in locked_groups if group in group_index}
+    if not locked_groups:
+        locked = set()
+    elif lut is not None:
+        locked = {int(lut[g]) for g in locked_groups if 0 <= g < nl and lut[g] >= 0}
+    else:
+        group_index = {int(group): i for i, group in enumerate(unique_groups)}
+        locked = {group_index[group] for group in locked_groups if group in group_index}
 
     repaired = repair_contacts(compact_uv, triangles, face_ids, locked, engine,
                                sign=chart['sign'], max_pairs=8, _diag=_diag)
     if repaired is None:
         return None
-    for compact_index in np.flatnonzero(np.any(repaired != compact_uv, axis=1)):
-        if compact_index not in locked:
-            group = int(unique_groups[compact_index])
-            raw[np.flatnonzero(loop_groups == group)] = repaired[compact_index]
+    changed_compact = np.flatnonzero(np.any(repaired != compact_uv, axis=1))
+    if len(changed_compact):
+        if locked:
+            changed_compact = np.asarray([c for c in changed_compact.tolist() if c not in locked], dtype=np.int64)
+        if len(changed_compact):
+            changed_groups = unique_groups[changed_compact]
+            mask = np.isin(loop_groups, changed_groups)
+            idx = np.searchsorted(changed_groups, loop_groups[mask])
+            raw[mask] = repaired[changed_compact[idx]]
+    return raw
+
+
+def tutte_seed(core, topo, chart, engine):
+    """Fast in-memory virtual-hole-cap Tutte harmonic seed for unpinned charts."""
+    positions = _chart_positions_array(topo, chart)
+    if positions.ndim != 2 or positions.shape[1:] != (3,) or not len(positions):
+        return None
+    loop_groups = topo._vgroup_array() if hasattr(topo, '_vgroup_array') else np.asarray(topo.loop_to_vgroup, dtype=np.int64)
+    triangle_groups = loop_groups[positions]
+    distinct = ((triangle_groups[:, 0] != triangle_groups[:, 1])
+                & (triangle_groups[:, 0] != triangle_groups[:, 2])
+                & (triangle_groups[:, 1] != triangle_groups[:, 2]))
+    if not np.all(distinct):
+        return None
+    nl = len(loop_groups)
+    g_min = int(triangle_groups.min())
+    g_max = int(triangle_groups.max())
+    if g_min >= 0 and g_max < nl:
+        seen_g = np.zeros(nl, dtype=np.bool_)
+        seen_g[triangle_groups.ravel()] = True
+        unique_groups = np.flatnonzero(seen_g).astype(np.int64, copy=False)
+        if len(unique_groups) < 3:
+            return None
+        lut = np.full(nl, -1, dtype=np.int32)
+        lut[unique_groups] = np.arange(len(unique_groups), dtype=np.int32)
+        triangles = lut[triangle_groups].astype(np.int64, copy=False)
+    else:
+        lut = None
+        unique_groups, inv_flat = np.unique(triangle_groups, return_inverse=True)
+        if len(unique_groups) < 3:
+            return None
+        triangles = inv_flat.reshape(-1, 3).astype(np.int64, copy=False)
+    representatives = (topo._vgroup_first_positions(unique_groups).tolist()
+                       if hasattr(topo, '_vgroup_first_positions')
+                       else [topo.vgroup_loops[int(g)][0] for g in unique_groups])
+    rep_loops = [topo.loops[p] for p in representatives]
+    xyz = np.asarray(core.mesh_reader.read_vert_co(rep_loops), dtype=np.float64)
+    uv = engine.tutte_seed(len(unique_groups), triangles, xyz)
+    if uv is None or not np.all(np.isfinite(uv)):
+        return None
+    tuv = uv[triangles]
+    ed = tuv[:, 1:] - tuv[:, :1]
+    cr = ed[:, 0, 0] * ed[:, 1, 1] - ed[:, 0, 1] * ed[:, 1, 0]
+    total_signed = float(cr.sum())
+    if not math.isfinite(total_signed) or abs(total_signed) <= 1e-14:
+        return None
+    if (total_signed > 0.0) != (chart['sign'] > 0):
+        uv[:, 0] *= -1.0
+    raw = np.asarray(topo.initial_uv, dtype=np.float64).copy()
+    chart_faces = set(chart['faces'])
+    if len(chart_faces) == len(topo.bm.faces):
+        if lut is not None and int(loop_groups.min()) >= 0 and int(loop_groups.max()) < nl:
+            mapped = lut[loop_groups]
+            in_set = mapped >= 0
+            raw[in_set] = uv[mapped[in_set]]
+        else:
+            idx = np.searchsorted(unique_groups, loop_groups)
+            in_set = (idx < len(unique_groups)) & (unique_groups[np.minimum(idx, len(unique_groups) - 1)] == loop_groups)
+            raw[in_set] = uv[idx[in_set]]
+    else:
+        loop_faces = np.asarray(topo.loop_faces, dtype=np.int64)
+        in_chart = np.isin(loop_faces, sorted(chart_faces))
+        sub_g = loop_groups[in_chart]
+        if lut is not None and len(sub_g) and int(sub_g.min()) >= 0 and int(sub_g.max()) < nl:
+            mapped = lut[sub_g]
+            in_set = mapped >= 0
+            pos_chart = np.flatnonzero(in_chart)[in_set]
+            raw[pos_chart] = uv[mapped[in_set]]
+        else:
+            idx = np.searchsorted(unique_groups, sub_g)
+            in_set = (idx < len(unique_groups)) & (unique_groups[np.minimum(idx, len(unique_groups) - 1)] == sub_g)
+            pos_chart = np.flatnonzero(in_chart)[in_set]
+            raw[pos_chart] = uv[idx[in_set]]
     return raw

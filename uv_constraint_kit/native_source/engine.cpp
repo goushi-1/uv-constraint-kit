@@ -1027,8 +1027,9 @@ API int uvck_solve(const Input* input,double* output,Output* stats) noexcept {
                         problem.hard_subspace_ready(x)) {
                     break;
                 }
+                const double e_floor = (!problem.soft && p.nt >= 4096) ? 1e-3 : 1e-12;
                 if(direction_ready && (!(contact_progress || overlap_progress) || stats->accepted>=100) && reduction>=0 &&
-                        reduction<=tolerance*std::max(std::abs(e),1e-12)) {
+                        reduction<=tolerance*std::max(std::abs(e),e_floor)) {
                     if(max_abs(g)>1e-3 && try_pin_witness()) continue;
                     break;
                 }
@@ -1063,12 +1064,47 @@ API int uvck_deform(I n,I ne,const I* edges,const double* weights,const double* 
 // Per-corner UV unions preserve the Python ordered union's representative IDs.
 API int uvck_uv_groups(I n,const I* vertices,const double* uv,double epsilon,I* output) noexcept {
     try {if(n<0 || !vertices || !uv || !output || epsilon<0 || !std::isfinite(epsilon)) return -1;
-        std::vector<I> parent(n);std::iota(parent.begin(),parent.end(),0);std::map<I,std::vector<I>> groups;
-        for(I i=0;i<n;++i) groups[vertices[i]].push_back(i);
+        if(n==0) return 0;
+        std::vector<I> parent(n);std::iota(parent.begin(),parent.end(),0);
         auto root=[&](I i) {while(parent[i]!=i) {parent[i]=parent[parent[i]];i=parent[i];}return i;};
-        for(const auto& item:groups) {const auto& members=item.second;
-            for(std::size_t a=0;a<members.size();++a) for(std::size_t b=a+1;b<members.size();++b) {
-                I i=members[a],j=members[b];if(std::abs(uv[2*i]-uv[2*j])<=epsilon && std::abs(uv[2*i+1]-uv[2*j+1])<=epsilon) parent[root(i)]=root(j);
+        I min_v=vertices[0],max_v=vertices[0];
+        for(I i=1;i<n;++i) {if(vertices[i]<min_v) min_v=vertices[i];if(vertices[i]>max_v) max_v=vertices[i];}
+        if(min_v>=0 && static_cast<std::size_t>(max_v)<static_cast<std::size_t>(n)*4+65536) {
+            const std::size_t nv=static_cast<std::size_t>(max_v)+1;
+            std::vector<std::uint32_t> off(nv+1,0);
+            for(I i=0;i<n;++i) ++off[static_cast<std::size_t>(vertices[i])+1];
+            for(std::size_t v=0;v<nv;++v) off[v+1]+=off[v];
+            std::vector<std::uint32_t> cur=off;
+            std::vector<I> members(static_cast<std::size_t>(n));
+            for(I i=0;i<n;++i) members[cur[static_cast<std::size_t>(vertices[i])]++]=i;
+            for(std::size_t v=0;v<nv;++v) {
+                const std::uint32_t lo=off[v],hi=off[v+1];
+                for(std::uint32_t a=lo;a<hi;++a) {
+                    const I i=members[a];
+                    const double ui=uv[2*i],vi=uv[2*i+1];
+                    for(std::uint32_t b=a+1;b<hi;++b) {
+                        const I j=members[b];
+                        if(std::abs(ui-uv[2*j])<=epsilon && std::abs(vi-uv[2*j+1])<=epsilon) parent[root(i)]=root(j);
+                    }
+                }
+            }
+        } else {
+            std::vector<std::pair<I,I>> pairs;
+            pairs.reserve(static_cast<std::size_t>(n));
+            for(I i=0;i<n;++i) pairs.emplace_back(vertices[i],i);
+            std::sort(pairs.begin(),pairs.end());
+            for(std::size_t lo=0;lo<pairs.size();) {
+                std::size_t hi=lo+1;
+                while(hi<pairs.size() && pairs[hi].first==pairs[lo].first) ++hi;
+                for(std::size_t a=lo;a<hi;++a) {
+                    const I i=pairs[a].second;
+                    const double ui=uv[2*i],vi=uv[2*i+1];
+                    for(std::size_t b=a+1;b<hi;++b) {
+                        const I j=pairs[b].second;
+                        if(std::abs(ui-uv[2*j])<=epsilon && std::abs(vi-uv[2*j+1])<=epsilon) parent[root(i)]=root(j);
+                    }
+                }
+                lo=hi;
             }
         }
         for(I i=0;i<n;++i) output[i]=root(i);return 0;
@@ -1268,7 +1304,37 @@ static bool orientation_normal_range(const Triangle& triangle) {
     }
     return true;
 }
+static inline bool point_eq(const Point& a,const Point& b) noexcept {
+    return a.x==b.x && a.y==b.y;
+}
+static inline bool edge_separates_tri(const Point& p,const Point& q,const Point& r,const Triangle& b) noexcept {
+    const double ex=q.x-p.x,ey=q.y-p.y;
+    const double aex=std::abs(ex),aey=std::abs(ey);
+    const double rx=r.x-p.x,ry=r.y-p.y;
+    const double det_r=ex*ry-ey*rx;
+    const double err_r=4e-15*(aex*std::abs(ry)+aey*std::abs(rx))+1e-11;
+    if(!(std::abs(det_r)>err_r)) return false;
+    const double sgn=det_r>0. ? 1. : -1.;
+    for(int k=0;k<3;++k) {
+        const Point& bk=b[k];
+        if(point_eq(bk,p) || point_eq(bk,q)) continue;
+        const double bx=bk.x-p.x,by=bk.y-p.y;
+        const double det_b=sgn*(ex*by-ey*bx);
+        const double err_b=4e-15*(aex*std::abs(by)+aey*std::abs(bx))+1e-11;
+        if(!(det_b< -err_b)) return false;
+    }
+    return true;
+}
+static inline bool triangles_separated_fast(const Triangle& a,const Triangle& b) noexcept {
+    return edge_separates_tri(a[0],a[1],a[2],b) ||
+           edge_separates_tri(a[1],a[2],a[0],b) ||
+           edge_separates_tri(a[2],a[0],a[1],b) ||
+           edge_separates_tri(b[0],b[1],b[2],a) ||
+           edge_separates_tri(b[1],b[2],b[0],a) ||
+           edge_separates_tri(b[2],b[0],b[1],a);
+}
 static bool triangles_overlap(const Triangle& a,const Triangle& b,OrientationFilter mode) {
+    if(triangles_separated_fast(a,b)) return false;
     if(triangle_intersection(a,b)>1e-10) return true;
     const bool filtered=mode==OrientationFilter::unrestricted
         || (mode==OrientationFilter::normal_range && orientation_normal_range(a) && orientation_normal_range(b));
@@ -1287,14 +1353,16 @@ struct CellKey {
     bool operator==(const CellKey& b) const {return bucket==b.bucket && x==b.x && y==b.y;}
 };
 struct CellHash {
-    std::size_t operator()(const CellKey& a) const {
-        auto h=std::hash<I>{}(a.bucket);
-        h^=std::hash<I>{}(a.x)+0x9e3779b9+(h<<6)+(h>>2);
-        return h^(std::hash<I>{}(a.y)+0x9e3779b9+(h<<6)+(h>>2));
+    std::size_t operator()(const CellKey& a) const noexcept {
+        std::uint64_t h=static_cast<std::uint64_t>(a.bucket)*0x9e3779b97f4a7c15ULL;
+        h^=static_cast<std::uint64_t>(a.x)*0xbf58476d1ce4e5b9ULL;
+        h^=static_cast<std::uint64_t>(a.y)*0x94d049bb133111ebULL;
+        h^=(h>>30);
+        return static_cast<std::size_t>(h);
     }
 };
+struct BBox2D { double x0,y0,x1,y1; };
 struct Bounds {
-    double x0,y0,x1,y1;
     I ix0=0,iy0=0,ix1=0,iy1=0,bucket=0;
     bool valid=false,large=false;
 };
@@ -1305,6 +1373,7 @@ static int check_overlaps_impl(I n,const I* faces,const I* roots,const std::uint
                             const double* current,const double* reference,I other,I existing,I* output,I* witness) noexcept {
     try {
         if(n<0 || !faces || !current || !reference || !output || (!OrderedPair && (!roots || !changed))) return -1;
+        std::vector<BBox2D> bboxes(n);
         std::vector<Bounds> boxes(n);Vec sizes;sizes.reserve(n);
         if constexpr (!OrderedPair) {
             if(!existing) {
@@ -1315,69 +1384,64 @@ static int check_overlaps_impl(I n,const I* faces,const I* roots,const std::uint
         }
         for(I i=0;i<n;++i) {
             const double* p=current+6*i;bool finite=true;for(int k=0;k<6;++k) finite&=std::isfinite(p[k]);if(!finite) continue;
-            auto& box=boxes[i];box.x0=std::min({p[0],p[2],p[4]});box.x1=std::max({p[0],p[2],p[4]});
-            box.y0=std::min({p[1],p[3],p[5]});box.y1=std::max({p[1],p[3],p[5]});box.valid=true;
-            double size=std::max(box.x1-box.x0,box.y1-box.y0);if(size>0) sizes.push_back(size);
+            auto& bb=bboxes[i];bb.x0=std::min({p[0],p[2],p[4]});bb.x1=std::max({p[0],p[2],p[4]});
+            bb.y0=std::min({p[1],p[3],p[5]});bb.y1=std::max({p[1],p[3],p[5]});boxes[i].valid=true;
+            double size=std::max(bb.x1-bb.x0,bb.y1-bb.y0);if(size>0) sizes.push_back(size);
         }
         double cell=1e-12;
         if(!sizes.empty()) {auto middle=sizes.begin()+sizes.size()/2;std::nth_element(sizes.begin(),middle,sizes.end());cell=std::max(*middle*2,1e-12);}
         if(!std::isfinite(cell)) return -2; // Python can handle unbounded integer cells.
         struct BoxLite { double x0,y0,x1,y1; I idx; };
         std::unordered_map<I,std::vector<BoxLite>> large_boxes,bucket_boxes;
+        const double inv_cell=1.0/cell;
         auto coordinate=[&](double value,I& out) {
-            double v=std::floor(value/cell);
+            double v=std::floor(value*inv_cell);
             if(!std::isfinite(v) || v< -9e18 || v>9e18) return false;
             out=static_cast<I>(v);return true;
         };
         std::size_t total_entries=0;
         for(I i=0;i<n;++i) {
             auto& b=boxes[i];if(!b.valid) continue;b.bucket=(OrderedPair || other)?0:roots[i];
-            if(!coordinate(b.x0,b.ix0) || !coordinate(b.x1,b.ix1) || !coordinate(b.y0,b.iy0) || !coordinate(b.y1,b.iy1)) return -2;
+            const auto& bb=bboxes[i];
+            if(!coordinate(bb.x0,b.ix0) || !coordinate(bb.x1,b.ix1) || !coordinate(bb.y0,b.iy0) || !coordinate(bb.y1,b.iy1)) return -2;
             // A cell count above 64 takes the existing large-triangle route.
             long double width=static_cast<long double>(b.ix1)-b.ix0+1,height=static_cast<long double>(b.iy1)-b.iy0+1;
             b.large=width*height>64;
-            if(b.large) large_boxes[b.bucket].push_back({b.x0,b.y0,b.x1,b.y1,i});
+            if(b.large) large_boxes[b.bucket].push_back({bb.x0,bb.y0,bb.x1,bb.y1,i});
             else total_entries+=static_cast<std::size_t>(b.ix1-b.ix0+1)*static_cast<std::size_t>(b.iy1-b.iy0+1);
         }
         const bool has_large=!large_boxes.empty();
         if(has_large) {
             for(I i=0;i<n;++i) {
                 const auto& b=boxes[i];
-                if(b.valid && large_boxes.count(b.bucket))
-                    bucket_boxes[b.bucket].push_back({b.x0,b.y0,b.x1,b.y1,i});
+                if(b.valid && large_boxes.count(b.bucket)) {
+                    const auto& bb=bboxes[i];
+                    bucket_boxes[b.bucket].push_back({bb.x0,bb.y0,bb.x1,bb.y1,i});
+                }
             }
         }
         std::size_t ht_size=256;
         while(ht_size<total_entries*2+16) ht_size<<=1;
         const std::size_t ht_mask=ht_size-1;
-        std::vector<I> ht_slot(ht_size,-1),cell_counts,entry_cid,entry_tri;
+        std::vector<std::int32_t> ht_slot(ht_size,-1),cell_counts,entry_cid,entry_tri;
         std::vector<CellKey> cell_keys;
         entry_cid.reserve(total_entries);
         entry_tri.reserve(total_entries);
         cell_keys.reserve(std::min<std::size_t>(total_entries,ht_size/2));
         cell_counts.reserve(std::min<std::size_t>(total_entries,ht_size/2));
         const CellHash hasher{};
-        auto find_or_insert=[&](const CellKey& key) -> I {
+        auto find_or_insert=[&](const CellKey& key) -> std::int32_t {
             std::size_t idx=hasher(key)&ht_mask;
             while(ht_slot[idx]>=0) {
-                const I cid=ht_slot[idx];
+                const std::int32_t cid=ht_slot[idx];
                 if(cell_keys[cid]==key) return cid;
                 idx=(idx+1)&ht_mask;
             }
-            const I cid=static_cast<I>(cell_keys.size());
+            const std::int32_t cid=static_cast<std::int32_t>(cell_keys.size());
             cell_keys.push_back(key);
             cell_counts.push_back(0);
             ht_slot[idx]=cid;
             return cid;
-        };
-        auto find_cell=[&](const CellKey& key) -> I {
-            std::size_t idx=hasher(key)&ht_mask;
-            while(ht_slot[idx]>=0) {
-                const I cid=ht_slot[idx];
-                if(cell_keys[cid]==key) return cid;
-                idx=(idx+1)&ht_mask;
-            }
-            return -1;
         };
         std::vector<std::size_t> tri_off(n+1,0);
         for(I i=0;i<n;++i) {
@@ -1385,10 +1449,10 @@ static int check_overlaps_impl(I n,const I* faces,const I* roots,const std::uint
             const auto& b=boxes[i];
             if(!b.valid || b.large) continue;
             for(I x=b.ix0;x<=b.ix1;++x) for(I y=b.iy0;y<=b.iy1;++y) {
-                const I cid=find_or_insert({b.bucket,x,y});
+                const std::int32_t cid=find_or_insert({b.bucket,x,y});
                 ++cell_counts[cid];
                 entry_cid.push_back(cid);
-                entry_tri.push_back(i);
+                entry_tri.push_back(static_cast<std::int32_t>(i));
             }
         }
         tri_off[n]=entry_cid.size();
@@ -1396,13 +1460,15 @@ static int check_overlaps_impl(I n,const I* faces,const I* roots,const std::uint
         for(std::size_t c=0;c<cell_counts.size();++c)
             cell_off[c+1]=cell_off[c]+static_cast<std::size_t>(cell_counts[c]);
         std::vector<std::size_t> cursor=cell_off;
-        std::vector<I> cell_tris(total_entries);
+        std::vector<std::int32_t> cell_tris(total_entries);
         for(std::size_t k=0;k<entry_tri.size();++k)
             cell_tris[cursor[entry_cid[k]]++]=entry_tri[k];
         const auto filtered_orientation=orientation_filter_mode();
         I tested=0,kind=0;
-        auto gather_into=[&](I i,std::vector<std::int32_t>& seen_buf,std::int32_t& visit_buf,std::vector<I>& cand_buf) {
+        const BBox2D* bb_ptr=bboxes.data();
+        auto gather_into=[&](I i,std::vector<std::int32_t>& seen_buf,std::int32_t& visit_buf,std::vector<I>& cand_buf,bool skip_lt_i=false) {
             const auto& a=boxes[i];
+            const auto abb=bb_ptr[i];
             const I fa=faces[i];
             const std::int32_t epoch=visit_buf++;
             if(epoch==std::numeric_limits<std::int32_t>::max()-1) {
@@ -1412,8 +1478,8 @@ static int check_overlaps_impl(I n,const I* faces,const I* roots,const std::uint
             cand_buf.clear();
             auto add_boxes=[&](const std::vector<BoxLite>& rows) {
                 for(const auto& lb:rows) {
-                    if(lb.idx!=i && faces[lb.idx]!=fa &&
-                       a.x0<lb.x1 && lb.x0<a.x1 && a.y0<lb.y1 && lb.y0<a.y1 && seen_buf[lb.idx]!=epoch) {
+                    if(lb.idx!=i && (!skip_lt_i || lb.idx>i) && faces[lb.idx]!=fa &&
+                       abb.x0<lb.x1 && lb.x0<abb.x1 && abb.y0<lb.y1 && lb.y0<abb.y1 && seen_buf[lb.idx]!=epoch) {
                         seen_buf[lb.idx]=epoch;
                         cand_buf.push_back(lb.idx);
                     }
@@ -1427,16 +1493,26 @@ static int check_overlaps_impl(I n,const I* faces,const I* roots,const std::uint
                     auto big=large_boxes.find(a.bucket);
                     if(big!=large_boxes.end()) add_boxes(big->second);
                 }
-                for(std::size_t e=tri_off[i];e<tri_off[i+1];++e) {
-                    const I cid=entry_cid[e];
+                const std::size_t e0=tri_off[i],e1=tri_off[i+1];
+                const bool single_cell=(e1==e0+1);
+                for(std::size_t e=e0;e<e1;++e) {
+                    const std::int32_t cid=entry_cid[e];
                     const std::size_t s0=cell_off[cid],s1=cell_off[cid+1];
                     for(std::size_t k=s0;k<s1;++k) {
-                        const I j=cell_tris[k];
-                        if(j==i || faces[j]==fa) continue;
-                        const auto& b=boxes[j];
-                        if(a.x0<b.x1 && b.x0<a.x1 && a.y0<b.y1 && b.y0<a.y1 && seen_buf[j]!=epoch) {
-                            seen_buf[j]=epoch;
-                            cand_buf.push_back(j);
+                        const I j=static_cast<I>(cell_tris[k]);
+                        if(j==i) continue;
+                        if constexpr (OrderedPair) {
+                            if(skip_lt_i && j<i) continue;
+                        } else {
+                            if((changed[j] && j<i) || (!other && roots[i]!=roots[j])) continue;
+                        }
+                        if(faces[j]==fa) continue;
+                        const auto& b=bb_ptr[j];
+                        if(abb.x0<b.x1 && b.x0<abb.x1 && abb.y0<b.y1 && b.y0<abb.y1) {
+                            if(single_cell || seen_buf[j]!=epoch) {
+                                if(!single_cell) seen_buf[j]=epoch;
+                                cand_buf.push_back(j);
+                            }
                         }
                     }
                 }
@@ -1469,11 +1545,12 @@ static int check_overlaps_impl(I n,const I* faces,const I* roots,const std::uint
         std::int32_t visit=0;
         if constexpr (OrderedPair) {
             auto has_pair=[&](I start,I end) -> I {
+                const bool skip_before=(start==0);
                 const unsigned nthreads=worker_count(end-start);
                 if(nthreads<=1u) {
                     for(I i=start;i<end;++i) {
                         if(!boxes[i].valid) continue;
-                        gather_into(i,seen,visit,candidates);
+                        gather_into(i,seen,visit,candidates,skip_before);
                         // An earlier partner is skipped only when both rows are
                         // active. Preserve clipping argument order on every probe.
                         for(I j:candidates)
@@ -1491,7 +1568,7 @@ static int check_overlaps_impl(I n,const I* faces,const I* roots,const std::uint
                     for(unsigned t=0;t<nthreads;++t) {
                         const I c0=start+(span*static_cast<I>(t))/static_cast<I>(nthreads);
                         const I c1=start+(span*static_cast<I>(t+1))/static_cast<I>(nthreads);
-                        workers.emplace_back([&,t,c0,c1]() {
+                        workers.emplace_back([&,t,c0,c1,skip_before]() {
                             std::vector<std::int32_t> t_seen(n,-1);
                             std::vector<I> t_cand;
                             std::int32_t t_visit=0;
@@ -1499,7 +1576,7 @@ static int check_overlaps_impl(I n,const I* faces,const I* roots,const std::uint
                             for(I i=c0;i<c1;++i) {
                                 if((i&63)==0 && i>=best_hit.load(std::memory_order_relaxed)) break;
                                 if(!boxes[i].valid) continue;
-                                gather_into(i,t_seen,t_visit,t_cand);
+                                gather_into(i,t_seen,t_visit,t_cand,skip_before);
                                 for(I j:t_cand) {
                                     if((j>=i || j<start) && test_pair(i,j,t_tested)) {
                                         I prev=best_hit.load(std::memory_order_relaxed);
@@ -1522,7 +1599,7 @@ static int check_overlaps_impl(I n,const I* faces,const I* roots,const std::uint
             // overlapping partner `j >= i`, eliminating repeated binary search.
             const I start=has_pair(0,n);
             if(start<0) {output[0]=0;output[1]=tested;return 0;}
-            gather_into(start,seen,visit,candidates);
+            gather_into(start,seen,visit,candidates,false);
             I partner=n;
             // Choose the smallest passing original index for row `start`.
             for(I j:candidates) if(j<partner && test_pair(start,j,tested)) partner=j;
@@ -1814,6 +1891,419 @@ API int uvck_filter_acyclic(I n_nodes,I n_order,const I* order_u,const I* order_
             out_adj[rb].clear();
             in_adj[rb].clear();
             accepted[k]=1;
+        }
+        return 0;
+    }catch(...){return -3;}
+}
+
+// Fast bijective virtual-hole-cap Tutte harmonic embedding via SSOR-PCG.
+// Returns 0 on verified convergence, 1 if topology is ineligible (non-manifold
+// boundary, no boundary, >64 holes, or non-convergent), negative on invalid args.
+API int uvck_tutte_seed(I nv,I nt,const I* tri,const double* xyz,double* uv_out) noexcept {
+    try {
+        if(nv<3 || nt<1 || nv>5000000 || nt>10000000 || !tri || !xyz || !uv_out) return -1;
+        for(I k=0;k<3*nt;++k) if(tri[k]<0 || tri[k]>=nv) return -1;
+        for(I k=0;k<3*nv;++k) if(!std::isfinite(xyz[k])) return 1;
+
+        const std::size_t nvs=static_cast<std::size_t>(nv);
+        const std::size_t nts=static_cast<std::size_t>(nt);
+        // Pack undirected canonical key (lo, hi) + direction bit so one sort gives
+        // manifold check, boundary edges, and unique undirected edges in linear time.
+        struct HalfEdge { std::uint64_t key; std::uint32_t u,v; };
+        std::vector<HalfEdge> hedges;
+        hedges.reserve(3*nts);
+        for(std::size_t t=0;t<nts;++t) {
+            const std::uint32_t a=static_cast<std::uint32_t>(tri[3*t]);
+            const std::uint32_t b=static_cast<std::uint32_t>(tri[3*t+1]);
+            const std::uint32_t c=static_cast<std::uint32_t>(tri[3*t+2]);
+            if(a==b || b==c || c==a) return 1;
+            auto push_he=[&](std::uint32_t u,std::uint32_t v) {
+                const std::uint32_t lo=u<v?u:v,hi=u<v?v:u;
+                hedges.push_back({(static_cast<std::uint64_t>(lo)<<32)|hi,u,v});
+            };
+            push_he(a,b);push_he(b,c);push_he(c,a);
+        }
+        std::sort(hedges.begin(),hedges.end(),[](const HalfEdge& x,const HalfEdge& y) { return x.key<y.key; });
+
+        std::vector<std::int32_t> b_next(nvs,-1);
+        std::vector<std::int32_t> b_verts;
+        std::vector<std::pair<std::uint32_t,std::uint32_t>> uedges;
+        uedges.reserve(hedges.size()/2+nvs/8+64);
+        for(std::size_t k=0;k<hedges.size();) {
+            std::size_t j=k+1;
+            while(j<hedges.size() && hedges[j].key==hedges[k].key) ++j;
+            const std::size_t cnt=j-k;
+            if(cnt>2) return 1; // non-manifold edge
+            if(cnt==2) {
+                if(hedges[k].u==hedges[k+1].u) return 1; // inconsistent winding
+            } else {
+                const std::uint32_t u=hedges[k].u,v=hedges[k].v;
+                if(b_next[u]>=0) return 1; // pinch / non-manifold boundary vertex
+                b_next[u]=static_cast<std::int32_t>(v);
+                b_verts.push_back(static_cast<std::int32_t>(u));
+            }
+            uedges.emplace_back(static_cast<std::uint32_t>(hedges[k].key>>32),
+                                static_cast<std::uint32_t>(hedges[k].key&0xffffffffu));
+            k=j;
+        }
+        if(b_verts.empty()) return 1;
+
+        std::vector<std::uint8_t> b_vis(nvs,0);
+        std::vector<std::vector<std::int32_t>> loops;
+        for(std::int32_t start:b_verts) {
+            if(b_vis[start]) continue;
+            std::vector<std::int32_t> ring;
+            std::int32_t cur=start;
+            while(cur>=0 && !b_vis[cur]) {
+                b_vis[cur]=1;
+                ring.push_back(cur);
+                cur=b_next[cur];
+            }
+            if(cur!=start || ring.size()<3) return 1;
+            loops.push_back(std::move(ring));
+            if(loops.size()>65) return 1;
+        }
+        if(loops.empty()) return 1;
+
+        auto edge_len3=[&](std::int32_t u,std::int32_t v) noexcept -> double {
+            const double dx=xyz[3*v]-xyz[3*u],dy=xyz[3*v+1]-xyz[3*u+1],dz=xyz[3*v+2]-xyz[3*u+2];
+            return std::max(std::sqrt(dx*dx+dy*dy+dz*dz),1e-8);
+        };
+        std::size_t outer_idx=0;
+        double best_perim=-1.0;
+        for(std::size_t li=0;li<loops.size();++li) {
+            const auto& ring=loops[li];
+            double perim=0.0;
+            for(std::size_t k=0;k<ring.size();++k)
+                perim+=edge_len3(ring[k],ring[(k+1)%ring.size()]);
+            if(perim>best_perim) {best_perim=perim;outer_idx=li;}
+        }
+
+        const std::size_t n_holes=loops.size()-1;
+        const std::size_t nv_aug=nvs+n_holes;
+        std::vector<std::uint8_t> is_b(nv_aug,0);
+        std::vector<double> uv(2*nv_aug,0.0);
+        {
+            const auto& outer=loops[outer_idx];
+            const std::size_t m=outer.size();
+            std::vector<double> lens(m);
+            double total_len=0.0;
+            for(std::size_t k=0;k<m;++k) {lens[k]=edge_len3(outer[k],outer[(k+1)%m]);total_len+=lens[k];}
+            if(!(total_len>0.0) || !std::isfinite(total_len)) return 1;
+            const double two_pi=6.28318530717958647692;
+            double acc=0.0;
+            for(std::size_t k=0;k<m;++k) {
+                const double th=two_pi*(acc/total_len);
+                const std::int32_t v=outer[k];
+                is_b[v]=1;
+                uv[2*v]=std::cos(th);
+                uv[2*v+1]=std::sin(th);
+                acc+=lens[k];
+            }
+        }
+        // Append virtual hole-cap spokes (unique by construction since hub >= nvs)
+        std::size_t h_id=0;
+        for(std::size_t li=0;li<loops.size();++li) {
+            if(li==outer_idx) continue;
+            const std::uint32_t hub=static_cast<std::uint32_t>(nvs+h_id++);
+            for(std::int32_t v:loops[li]) uedges.emplace_back(static_cast<std::uint32_t>(v),hub);
+        }
+
+        // Compact free (interior) vertices to [0..nf_free) so inner loops are branchless
+        std::vector<std::int32_t> v2f(nv_aug,-1);
+        std::vector<std::uint32_t> f2v;
+        f2v.reserve(nv_aug);
+        for(std::size_t i=0;i<nv_aug;++i) if(!is_b[i]) {
+            v2f[i]=static_cast<std::int32_t>(f2v.size());
+            f2v.push_back(static_cast<std::uint32_t>(i));
+        }
+        const std::size_t nf_free=f2v.size();
+        if(nf_free==0) {
+            for(std::size_t i=0;i<nvs;++i) {uv_out[2*i]=uv[2*i];uv_out[2*i+1]=uv[2*i+1];}
+            return 0;
+        }
+
+        // Weighted Graph Laplacian level for Aggregation V-Cycle Multigrid PCG
+        struct MgLevel {
+            std::size_t n=0;
+            std::vector<std::uint32_t> off;
+            std::vector<std::int32_t> adj;
+            std::vector<double> w;        // off-diagonal positive edge weights
+            std::vector<double> diag;     // diagonal >= sum(w)
+            std::vector<double> inv_diag;
+            std::vector<double> b_def;    // boundary deficit diag - sum(w)
+            std::vector<std::int32_t> agg; // map fine->coarse (empty on coarsest)
+            std::vector<double> rhs_buf,x_buf;
+        };
+
+        std::vector<MgLevel> levels;
+        levels.reserve(8);
+        {
+            MgLevel lv0;
+            lv0.n=nf_free;
+            lv0.off.assign(nf_free+1,0);
+            lv0.diag.assign(nf_free,0.0);
+            lv0.b_def.assign(nf_free,0.0);
+            lv0.rhs_buf.assign(2*nf_free,0.0);
+            for(const auto& e:uedges) {
+                const std::int32_t fu=v2f[e.first],fv=v2f[e.second];
+                if(fu>=0 && fv>=0) {
+                    ++lv0.off[static_cast<std::size_t>(fu)+1];
+                    ++lv0.off[static_cast<std::size_t>(fv)+1];
+                    lv0.diag[fu]+=1.0;lv0.diag[fv]+=1.0;
+                } else if(fu>=0) {
+                    lv0.diag[fu]+=1.0;lv0.b_def[fu]+=1.0;
+                    lv0.rhs_buf[2*fu]+=uv[2*e.second];lv0.rhs_buf[2*fu+1]+=uv[2*e.second+1];
+                } else if(fv>=0) {
+                    lv0.diag[fv]+=1.0;lv0.b_def[fv]+=1.0;
+                    lv0.rhs_buf[2*fv]+=uv[2*e.first];lv0.rhs_buf[2*fv+1]+=uv[2*e.first+1];
+                }
+            }
+            lv0.inv_diag.resize(nf_free);
+            for(std::size_t i=0;i<nf_free;++i) {
+                if(!(lv0.diag[i]>0.0)) return 1;
+                lv0.inv_diag[i]=1.0/lv0.diag[i];
+                lv0.off[i+1]+=lv0.off[i];
+            }
+            lv0.adj.resize(lv0.off[nf_free]);
+            lv0.w.assign(lv0.off[nf_free],1.0);
+            std::vector<std::uint32_t> cur=lv0.off;
+            for(const auto& e:uedges) {
+                const std::int32_t fu=v2f[e.first],fv=v2f[e.second];
+                if(fu>=0 && fv>=0) {
+                    lv0.adj[cur[fu]++]=fv;
+                    lv0.adj[cur[fv]++]=fu;
+                }
+            }
+            levels.push_back(std::move(lv0));
+        }
+
+        // Build exact Galerkin aggregation hierarchy (P piecewise-constant -> A_c = P^T A_f P)
+        while(levels.back().n>64 && levels.size()<8) {
+            auto& fine=levels.back();
+            const std::size_t nf=fine.n;
+            fine.agg.assign(nf,-1);
+            std::int32_t nc=0;
+            for(std::size_t i=0;i<nf;++i) {
+                if(fine.agg[i]>=0) continue;
+                bool has_free_nbr=false;
+                for(std::uint32_t k=fine.off[i];k<fine.off[i+1];++k)
+                    if(fine.agg[fine.adj[k]]<0) {has_free_nbr=true;break;}
+                if(has_free_nbr) {
+                    const std::int32_t c=nc++;
+                    fine.agg[i]=c;
+                    for(std::uint32_t k=fine.off[i];k<fine.off[i+1];++k) {
+                        const std::int32_t j=fine.adj[k];
+                        if(fine.agg[j]<0) fine.agg[j]=c;
+                    }
+                }
+            }
+            // Attach remaining singletons to strongest already-assigned neighbor
+            for(std::size_t i=0;i<nf;++i) {
+                if(fine.agg[i]>=0) continue;
+                std::int32_t best_c=-1;
+                double best_w=-1.0;
+                for(std::uint32_t k=fine.off[i];k<fine.off[i+1];++k) {
+                    const std::int32_t cj=fine.agg[fine.adj[k]];
+                    if(cj>=0 && (fine.w[k]>best_w || (fine.w[k]==best_w && cj<best_c))) {
+                        best_w=fine.w[k];best_c=cj;
+                    }
+                }
+                fine.agg[i]=(best_c>=0)?best_c:(nc++);
+            }
+            const std::size_t ncs=static_cast<std::size_t>(nc);
+            if(ncs==0 || ncs*4>=nf*3) {fine.agg.clear();break;}
+
+            struct CEdge { std::uint64_t key; double w; };
+            std::vector<CEdge> cedges;
+            cedges.reserve(fine.adj.size()/2);
+            MgLevel coarse;
+            coarse.n=ncs;
+            coarse.b_def.assign(ncs,0.0);
+            for(std::size_t i=0;i<nf;++i) {
+                const std::int32_t ci=fine.agg[i];
+                coarse.b_def[ci]+=fine.b_def[i];
+                for(std::uint32_t k=fine.off[i];k<fine.off[i+1];++k) {
+                    const std::int32_t j=fine.adj[k];
+                    if(static_cast<std::size_t>(j)<=i) continue;
+                    const std::int32_t cj=fine.agg[j];
+                    if(ci!=cj) {
+                        const std::uint32_t lo=static_cast<std::uint32_t>(ci<cj?ci:cj);
+                        const std::uint32_t hi=static_cast<std::uint32_t>(ci<cj?cj:ci);
+                        cedges.push_back({(static_cast<std::uint64_t>(lo)<<32)|hi,fine.w[k]});
+                    }
+                }
+            }
+            std::sort(cedges.begin(),cedges.end(),[](const CEdge& a,const CEdge& b){ return a.key<b.key; });
+            coarse.off.assign(ncs+1,0);
+            coarse.diag=coarse.b_def;
+            std::vector<CEdge> merged;
+            merged.reserve(cedges.size());
+            for(std::size_t k=0;k<cedges.size();) {
+                double wsum=cedges[k].w;
+                std::size_t j=k+1;
+                while(j<cedges.size() && cedges[j].key==cedges[k].key) {wsum+=cedges[j].w;++j;}
+                const std::uint32_t u=static_cast<std::uint32_t>(cedges[k].key>>32);
+                const std::uint32_t v=static_cast<std::uint32_t>(cedges[k].key&0xffffffffu);
+                ++coarse.off[u+1];++coarse.off[v+1];
+                coarse.diag[u]+=wsum;coarse.diag[v]+=wsum;
+                merged.push_back({cedges[k].key,wsum});
+                k=j;
+            }
+            coarse.inv_diag.resize(ncs);
+            for(std::size_t i=0;i<ncs;++i) {
+                coarse.inv_diag[i]=(coarse.diag[i]>0.0)?(1.0/coarse.diag[i]):0.0;
+                coarse.off[i+1]+=coarse.off[i];
+            }
+            coarse.adj.resize(coarse.off[ncs]);
+            coarse.w.resize(coarse.off[ncs]);
+            std::vector<std::uint32_t> cur=coarse.off;
+            for(const auto& e:merged) {
+                const std::int32_t u=static_cast<std::int32_t>(e.key>>32);
+                const std::int32_t v=static_cast<std::int32_t>(e.key&0xffffffffu);
+                const std::uint32_t pu=cur[u]++,pv=cur[v]++;
+                coarse.adj[pu]=v;coarse.w[pu]=e.w;
+                coarse.adj[pv]=u;coarse.w[pv]=e.w;
+            }
+            coarse.rhs_buf.resize(2*ncs);
+            coarse.x_buf.resize(2*ncs);
+            levels.push_back(std::move(coarse));
+        }
+
+        // Symmetric V-Cycle preconditioner (forward GS + recursive coarse + backward GS => SPD)
+        const std::size_t last_lv=levels.size()-1;
+        auto vcycle=[&](auto&& self,std::size_t l,const double* r,double* x) -> void {
+            auto& lv=levels[l];
+            const std::size_t n=lv.n;
+            const auto* off=lv.off.data();
+            const auto* adj=lv.adj.data();
+            const auto* w=lv.w.data();
+            const auto* inv_d=lv.inv_diag.data();
+            if(l==last_lv) {
+                std::fill(x,x+2*n,0.0);
+                for(int sw=0;sw<40;++sw) {
+                    for(std::size_t i=0;i<n;++i) {
+                        double s0=r[2*i],s1=r[2*i+1];
+                        for(std::uint32_t k=off[i];k<off[i+1];++k) {
+                            const std::int32_t j=adj[k];const double wk=w[k];
+                            s0+=wk*x[2*j];s1+=wk*x[2*j+1];
+                        }
+                        const double id=inv_d[i];
+                        x[2*i]=s0*id;x[2*i+1]=s1*id;
+                    }
+                    for(std::size_t i=n;i-->0;) {
+                        double s0=r[2*i],s1=r[2*i+1];
+                        for(std::uint32_t k=off[i];k<off[i+1];++k) {
+                            const std::int32_t j=adj[k];const double wk=w[k];
+                            s0+=wk*x[2*j];s1+=wk*x[2*j+1];
+                        }
+                        const double id=inv_d[i];
+                        x[2*i]=s0*id;x[2*i+1]=s1*id;
+                    }
+                }
+                return;
+            }
+            // Pre-smooth: 1 forward Gauss-Seidel sweep from x=0
+            for(std::size_t i=0;i<n;++i) {
+                double s0=r[2*i],s1=r[2*i+1];
+                for(std::uint32_t k=off[i];k<off[i+1];++k) {
+                    const std::int32_t j=adj[k];
+                    if(static_cast<std::size_t>(j)<i) {
+                        const double wk=w[k];
+                        s0+=wk*x[2*j];s1+=wk*x[2*j+1];
+                    }
+                }
+                const double id=inv_d[i];
+                x[2*i]=s0*id;x[2*i+1]=s1*id;
+            }
+            // Residual restriction: r_c = P^T (r - A x)
+            auto& clv=levels[l+1];
+            double* rc=clv.rhs_buf.data();
+            double* xc=clv.x_buf.data();
+            std::fill(rc,rc+2*clv.n,0.0);
+            const auto* diag=lv.diag.data();
+            const auto* agg=lv.agg.data();
+            for(std::size_t i=0;i<n;++i) {
+                double a0=diag[i]*x[2*i],a1=diag[i]*x[2*i+1];
+                for(std::uint32_t k=off[i];k<off[i+1];++k) {
+                    const std::int32_t j=adj[k];const double wk=w[k];
+                    a0-=wk*x[2*j];a1-=wk*x[2*j+1];
+                }
+                const std::int32_t c=agg[i];
+                rc[2*c]+=r[2*i]-a0;
+                rc[2*c+1]+=r[2*i+1]-a1;
+            }
+            self(self,l+1,rc,xc);
+            // Prolongate: x += P x_c
+            for(std::size_t i=0;i<n;++i) {
+                const std::int32_t c=agg[i];
+                x[2*i]+=xc[2*c];
+                x[2*i+1]+=xc[2*c+1];
+            }
+            // Post-smooth: 1 backward Gauss-Seidel sweep (exact adjoint of forward GS)
+            for(std::size_t i=n;i-->0;) {
+                double s0=r[2*i],s1=r[2*i+1];
+                for(std::uint32_t k=off[i];k<off[i+1];++k) {
+                    const std::int32_t j=adj[k];const double wk=w[k];
+                    s0+=wk*x[2*j];s1+=wk*x[2*j+1];
+                }
+                const double id=inv_d[i];
+                x[2*i]=s0*id;x[2*i+1]=s1*id;
+            }
+        };
+
+        // Preconditioned Conjugate Gradient for both u and v simultaneously
+        const auto& lv0=levels[0];
+        const auto* off0=lv0.off.data();
+        const auto* adj0=lv0.adj.data();
+        const auto* diag0=lv0.diag.data();
+        std::vector<double> x(2*nf_free,0.0),r=lv0.rhs_buf,z(2*nf_free,0.0),p(2*nf_free,0.0),Ap(2*nf_free,0.0);
+        vcycle(vcycle,0,r.data(),z.data());
+        p=z;
+        double rz0=0.0,rz1=0.0;
+        for(std::size_t i=0;i<nf_free;++i) {rz0+=r[2*i]*z[2*i];rz1+=r[2*i+1]*z[2*i+1];}
+        bool converged=false;
+        for(int it=0;it<200;++it) {
+            double pAp0=0.0,pAp1=0.0;
+            for(std::size_t i=0;i<nf_free;++i) {
+                double a0=diag0[i]*p[2*i],a1=diag0[i]*p[2*i+1];
+                for(std::uint32_t k=off0[i];k<off0[i+1];++k) {
+                    const std::int32_t j=adj0[k];
+                    a0-=p[2*j];a1-=p[2*j+1];
+                }
+                Ap[2*i]=a0;Ap[2*i+1]=a1;
+                pAp0+=p[2*i]*a0;pAp1+=p[2*i+1]*a1;
+            }
+            const double alpha0=(pAp0>1e-30)?(rz0/pAp0):0.0;
+            const double alpha1=(pAp1>1e-30)?(rz1/pAp1):0.0;
+            double max_r=0.0;
+            for(std::size_t i=0;i<nf_free;++i) {
+                x[2*i]+=alpha0*p[2*i];
+                x[2*i+1]+=alpha1*p[2*i+1];
+                r[2*i]-=alpha0*Ap[2*i];
+                r[2*i+1]-=alpha1*Ap[2*i+1];
+                max_r=std::max(max_r,std::max(std::abs(r[2*i]),std::abs(r[2*i+1])));
+            }
+            if(!std::isfinite(max_r)) return 1;
+            if(max_r<1e-8) {converged=true;break;}
+            vcycle(vcycle,0,r.data(),z.data());
+            double rz0_n=0.0,rz1_n=0.0;
+            for(std::size_t i=0;i<nf_free;++i) {rz0_n+=r[2*i]*z[2*i];rz1_n+=r[2*i+1]*z[2*i+1];}
+            const double beta0=(rz0>1e-30)?(rz0_n/rz0):0.0;
+            const double beta1=(rz1>1e-30)?(rz1_n/rz1):0.0;
+            for(std::size_t i=0;i<nf_free;++i) {
+                p[2*i]=z[2*i]+beta0*p[2*i];
+                p[2*i+1]=z[2*i+1]+beta1*p[2*i+1];
+            }
+            rz0=rz0_n;rz1=rz1_n;
+        }
+        if(!converged) return 1;
+        for(std::size_t i=0;i<nvs;++i) {
+            const std::int32_t fi=v2f[i];
+            const double u=(fi<0)?uv[2*i]:x[2*fi];
+            const double v=(fi<0)?uv[2*i+1]:x[2*fi+1];
+            if(!std::isfinite(u) || !std::isfinite(v)) return 1;
+            uv_out[2*i]=u;uv_out[2*i+1]=v;
         }
         return 0;
     }catch(...){return -3;}

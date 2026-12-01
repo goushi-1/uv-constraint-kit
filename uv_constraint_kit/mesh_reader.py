@@ -83,6 +83,38 @@ def capture(bm, layer):
     return value
 
 
+def capture_fast(bm, layer):
+    """Capture BMesh topology without building loop_pos dict; returns None to fall back."""
+    global _captures
+    module = _load()
+    function = getattr(module, 'capture_fast', None) if module is not None else None
+    if function is None:
+        return None
+    _main_thread()
+    value = function(bm, layer)
+    if value is None:
+        return None
+    loops, uv, sizes, vertices, offsets, members = value
+    value = (loops, np.frombuffer(uv, dtype=np.float64).reshape(-1, 2),
+             np.frombuffer(sizes, dtype=np.int64), np.frombuffer(vertices, dtype=np.int64),
+             np.frombuffer(offsets, dtype=np.int64), np.frombuffer(members, dtype=np.int64))
+    _captures += 1
+    return value
+
+
+def loop_triangles_indices(bm, loop_pos):
+    """Map bm.calc_loop_triangles() into contiguous int64[nt, 3] loop positions, or None."""
+    module = _load()
+    function = getattr(module, 'loop_triangles_indices', None) if module is not None else None
+    if function is None:
+        return None
+    _main_thread()
+    raw = function(bm, loop_pos)
+    if not raw:
+        return np.empty((0, 3), dtype=np.int64)
+    return np.frombuffer(raw, dtype=np.int64).reshape(-1, 3)
+
+
 def read_uv(loops, layer):
     global _reads
     module = _load()
@@ -92,6 +124,21 @@ def read_uv(loops, layer):
     value = np.frombuffer(module.read_uv(loops, layer), dtype=np.float64).reshape(-1, 2)
     _reads += 1
     return value
+
+
+def read_vert_co(loops):
+    """Read 3D float32 vertex coordinates from a live loop sequence."""
+    module = _load()
+    function = getattr(module, 'read_vert_co', None)
+    if function is None:
+        if not loops:
+            return np.empty((0, 3), dtype=np.float32)
+        return np.asarray([loop.vert.co for loop in loops], dtype=np.float32).reshape(-1, 3)
+    _main_thread()
+    raw = function(loops)
+    if not raw:
+        return np.empty((0, 3), dtype=np.float32)
+    return np.frombuffer(raw, dtype=np.float32).reshape(-1, 3)
 
 
 def write_uv(loops, layer, uv):
@@ -228,7 +275,7 @@ def collect_loops(bm):
     return value
 
 
-def constraint_records(bm, layer):
+def constraint_records(bm, layer, loops=None):
     """Read current marks without retaining handles or updating mesh indices."""
     global _record_reads
     module = _load()
@@ -236,7 +283,7 @@ def constraint_records(bm, layer):
     if function is None:
         return None
     _main_thread()
-    value = function(bm, layer)
+    value = function(bm, layer) if loops is None else function(bm, layer, loops)
     _record_reads += 1
     return value
 

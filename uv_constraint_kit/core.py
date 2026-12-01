@@ -125,7 +125,7 @@ def aligned_group_layer(bm, create=False):
     return layer
 
 
-def write_constraint_marks(bm, positions, kind, *, _loop_count=None):
+def write_constraint_marks(bm, positions, kind, *, _loop_count=None, _loops=None):
     """Write one mark action, giving aligned edges one unused positive batch ID.
 
     IDs live in undoable mesh data, with no process counter. Old zero IDs cannot
@@ -138,12 +138,14 @@ def write_constraint_marks(bm, positions, kind, *, _loop_count=None):
     if min(positions) < 0 or max(positions) >= count:
         raise IndexError('Constraint loop position is outside the mesh')
     # Allocate every needed custom-data layer before acquiring loop/layer handles.
+    created_layer = constraint_layer(bm) is None
     constraint_layer(bm, create=True)
+    created_groups = (kind == C_ALIGNED and aligned_group_layer(bm) is None)
     if kind == C_ALIGNED:
         aligned_group_layer(bm, create=True)
     prepare_bm(bm)
     layer, groups = constraint_layer(bm), aligned_group_layer(bm)
-    loops = loops_in_order(bm)
+    loops = _loops if (_loops is not None and not created_layer and not created_groups) else loops_in_order(bm)
     batch = 0
     used = set()
     # Other kinds need no ID allocation. The caller's atomic persistence step
@@ -258,17 +260,17 @@ CONSTRAINT_STORE_VERSION = 1
 _STORE_STRIDE = 4
 
 
-def _store_records(bm, attribute=CONSTRAINT_ATTR):
+def _store_records(bm, attribute=CONSTRAINT_ATTR, *, _loops=None):
     """The mirror's payload for the layer a BMesh is currently holding."""
     layer = bm.loops.layers.int.get(attribute)
     if layer is None:
         return []
     prepare_bm(bm)
-    captured = mesh_reader.constraint_records(bm, layer)
+    captured = mesh_reader.constraint_records(bm, layer, loops=_loops)
     if captured is not None:
         return captured
     out = []
-    for position, loop in enumerate(loops_in_order(bm)):
+    for position, loop in enumerate(loops_in_order(bm) if _loops is None else _loops):
         kind = loop[layer]
         if kind == C_NONE:
             continue
@@ -277,17 +279,17 @@ def _store_records(bm, attribute=CONSTRAINT_ATTR):
     return out
 
 
-def store_constraints(obj, bm):
+def store_constraints(obj, bm, *, _loops=None):
     """Mirror a BMesh's constraint layer onto the object.  Returns the count.
 
     Call after every mutation of the layer.  An empty layer deletes the mirror
     rather than storing an empty array, so "the property exists" always means
     "there is something to recover".
     """
-    data = _store_records(bm)
+    data = _store_records(bm, _loops=_loops)
     aligned = {data[i] for i in range(0, len(data), _STORE_STRIDE)
                if data[i + 3] == C_ALIGNED}
-    group_data = _store_records(bm, ALIGNED_GROUP_ATTR) if aligned else []
+    group_data = _store_records(bm, ALIGNED_GROUP_ATTR, _loops=_loops) if aligned else []
     groups = []
     for i in range(0, len(group_data), _STORE_STRIDE):
         if group_data[i] not in aligned:
@@ -492,20 +494,30 @@ class UVTopology:
         self.bm = bm
         self.uvl = uvl
         prepare_bm(bm)
-        captured = mesh_reader.capture(bm, uvl)
-        if captured is None:
-            self.loops = loops_in_order(bm)
-            self.loop_pos = {loop: i for i, loop in enumerate(self.loops)}
-            sizes = np.fromiter((len(face.loops) for face in bm.faces), dtype=np.int64)
-            coordinates = [tuple(loop[uvl].uv) for loop in self.loops]
-            self._loop_vertices = np.asarray([loop.vert.index for loop in self.loops], dtype=np.int64)
-        else:
-            self.loops, self.loop_pos, coordinates, face_sizes, vertices, offsets, radial = captured
+        fast_cap = (mesh_reader.capture_fast(bm, uvl)
+                    if hasattr(mesh_reader, 'capture_fast') else None)
+        if fast_cap is not None:
+            self.loops, coordinates, face_sizes, vertices, offsets, radial = fast_cap
             sizes = np.asarray(face_sizes, dtype=np.int64)
             self._loop_vertices = np.asarray(vertices, dtype=np.int64)
             self._radial_connectivity = (np.asarray(offsets, dtype=np.int64),
                                          np.asarray(radial, dtype=np.int64))
-            del captured, face_sizes, vertices, offsets, radial
+            del fast_cap, face_sizes, vertices, offsets, radial
+        else:
+            captured = mesh_reader.capture(bm, uvl)
+            if captured is None:
+                self.loops = loops_in_order(bm)
+                self.loop_pos = {loop: i for i, loop in enumerate(self.loops)}
+                sizes = np.fromiter((len(face.loops) for face in bm.faces), dtype=np.int64)
+                coordinates = [tuple(loop[uvl].uv) for loop in self.loops]
+                self._loop_vertices = np.asarray([loop.vert.index for loop in self.loops], dtype=np.int64)
+            else:
+                self.loops, self.loop_pos, coordinates, face_sizes, vertices, offsets, radial = captured
+                sizes = np.asarray(face_sizes, dtype=np.int64)
+                self._loop_vertices = np.asarray(vertices, dtype=np.int64)
+                self._radial_connectivity = (np.asarray(offsets, dtype=np.int64),
+                                             np.asarray(radial, dtype=np.int64))
+                del captured, face_sizes, vertices, offsets, radial
         self.loop_count = len(self.loops)
         # Face-major loop order supplies exact face/next indices without
         # repeatedly reading wrapped BMesh links during numerical solves.
@@ -516,16 +528,17 @@ class UVTopology:
         if len(ends):
             following[ends-1] = np.concatenate(([0], ends[:-1]))
         self._loop_next_array = following
-        self.loop_next = following.tolist()
         self.loop_faces = np.repeat(np.arange(len(bm.faces), dtype=np.int64), sizes)
         native_coordinates = np.asarray(coordinates, dtype=np.float64)
         native_groups = native_engine.uv_groups(
-            self._loop_vertices, native_coordinates, UV_EPS)
+            self._loop_vertices, native_coordinates, UV_EPS, as_array=True)
         self._vgroup_first_cache = None
         if native_groups is None:
+            self._vgroup_arr = None
             self._build_uv_vertices(coordinates)
         else:
-            self.loop_to_vgroup = native_groups
+            self._vgroup_arr = native_groups
+            self.loop_to_vgroup = native_groups.tolist()
             self.__dict__.pop('vgroup_loops', None)
         self._build_islands(coordinates, _native_coordinates=native_coordinates)
         # Numeric values only: the checked solver can reuse this exact input
@@ -540,31 +553,52 @@ class UVTopology:
             vg = dict(vg)
             self.__dict__['vgroup_loops'] = vg
             return vg
+        if name == 'loop_pos':
+            pos = {loop: i for i, loop in enumerate(self.loops)}
+            self.__dict__['loop_pos'] = pos
+            return pos
+        if name == 'loop_next':
+            ln = self._loop_next_array.tolist()
+            self.__dict__['loop_next'] = ln
+            return ln
         raise AttributeError(f'{type(self).__name__!r} object has no attribute {name!r}')
 
+    def _vgroup_array(self):
+        """Cached int64 ndarray view of loop_to_vgroup."""
+        arr = getattr(self, '_vgroup_arr', None)
+        if arr is None:
+            arr = self._vgroup_arr = np.asarray(self.loop_to_vgroup, dtype=np.int64)
+        return arr
+
     def _vgroup_first_positions(self, groups_arr):
-        """Return first loop position per requested UV group without building vgroup_loops."""
+        """Return a valid representative loop position per requested UV group."""
+        g_arr = self._vgroup_array()
+        req = np.asarray(groups_arr, dtype=np.int64)
+        if (len(req) and len(g_arr) and int(req.min()) >= 0
+                and int(req.max()) < len(g_arr) and np.all(g_arr[req] == req)):
+            return req
         cache = getattr(self, '_vgroup_first_cache', None)
         if cache is None:
-            g = np.asarray(self.loop_to_vgroup, dtype=np.int64)
-            cache = self._vgroup_first_cache = np.unique(g, return_index=True)
+            cache = self._vgroup_first_cache = np.unique(g_arr, return_index=True)
         all_u, all_first = cache
-        return all_first[np.searchsorted(all_u, groups_arr)]
+        return all_first[np.searchsorted(all_u, req)]
 
-    def refresh_uv(self):
+    def refresh_uv(self, *, _coordinates=None):
         """Refresh UV partitions after coordinate writes within this operation.
 
         The mesh, loop ordering and BMesh wrapper must be unchanged. Native
         unwrap, mesh edits, undo and subsequent operations need a new topology.
         """
-        coordinates = mesh_reader.read_uv(self.loops, self.uvl)
+        coordinates = mesh_reader.read_uv(self.loops, self.uvl) if _coordinates is None else _coordinates
         native_coordinates = np.asarray(coordinates, dtype=np.float64)
-        groups = native_engine.uv_groups(self._loop_vertices, native_coordinates, UV_EPS)
+        groups = native_engine.uv_groups(self._loop_vertices, native_coordinates, UV_EPS, as_array=True)
         self._vgroup_first_cache = None
         if groups is None:
+            self._vgroup_arr = None
             self._build_uv_vertices(coordinates)
         else:
-            self.loop_to_vgroup = groups
+            self._vgroup_arr = groups
+            self.loop_to_vgroup = groups.tolist()
             self.__dict__.pop('vgroup_loops', None)
         self._build_islands(coordinates, _native_coordinates=native_coordinates)
         self.initial_uv = coordinates
@@ -589,12 +623,9 @@ class UVTopology:
         """Cached (face_index, (loop_pos0, loop_pos1, loop_pos2)) tuples for this topology."""
         rows = getattr(self, '_triangle_rows', None)
         if rows is None:
-            pos = self.loop_pos
-            lf = self.loop_faces.tolist()
+            tri_faces, tri_loops = self._triangle_arrays()
             rows = self._triangle_rows = tuple(
-                (lf[p0], (p0, pos[tri[1]], pos[tri[2]]))
-                for tri in self.loop_triangles()
-                for p0 in (pos[tri[0]],)
+                (fi, tuple(pos)) for fi, pos in zip(tri_faces.tolist(), tri_loops.tolist())
             )
         return rows
 
@@ -618,13 +649,31 @@ class UVTopology:
         """Cached (tri_faces[nt], tri_loops[nt, 3]) int64 arrays for this topology."""
         arrays = getattr(self, '_triangle_arrays_cache', None)
         if arrays is None:
-            rows = self.triangle_rows()
-            if rows:
-                tri_faces = np.asarray([fi for fi, _ in rows], dtype=np.int64)
-                tri_loops = np.asarray([pos for _, pos in rows], dtype=np.int64).reshape(-1, 3)
+            sizes = getattr(self, '_face_sizes', None)
+            if (sizes is not None and len(sizes) and int(sizes.min()) == 3
+                    and int(sizes.max()) == 3 and self.loop_count == len(sizes) * 3):
+                # Pure-triangle BMesh tessellation is identically face-major (3i, 3i+1, 3i+2).
+                tri_faces = np.arange(len(sizes), dtype=np.int64)
+                tri_loops = np.arange(self.loop_count, dtype=np.int64).reshape(-1, 3)
             else:
-                tri_faces = np.empty(0, dtype=np.int64)
-                tri_loops = np.empty((0, 3), dtype=np.int64)
+                native_tris = (mesh_reader.loop_triangles_indices(self.bm, self.loop_pos)
+                               if hasattr(mesh_reader, 'loop_triangles_indices') else None)
+                if native_tris is not None:
+                    tri_loops = np.asarray(native_tris, dtype=np.int64).reshape(-1, 3)
+                    tri_faces = (self.loop_faces[tri_loops[:, 0]] if len(tri_loops)
+                                 else np.empty(0, dtype=np.int64))
+                else:
+                    pos = self.loop_pos
+                    lf = self.loop_faces
+                    raw = [(int(lf[p0]), p0, pos[tri[1]], pos[tri[2]])
+                           for tri in self.loop_triangles() for p0 in (pos[tri[0]],)]
+                    if raw:
+                        arr = np.asarray(raw, dtype=np.int64)
+                        tri_faces = np.ascontiguousarray(arr[:, 0])
+                        tri_loops = np.ascontiguousarray(arr[:, 1:])
+                    else:
+                        tri_faces = np.empty(0, dtype=np.int64)
+                        tri_loops = np.empty((0, 3), dtype=np.int64)
             arrays = self._triangle_arrays_cache = (tri_faces, tri_loops)
         return arrays
 
@@ -705,7 +754,7 @@ class UVTopology:
 
     def next_position(self, position):
         """Position of the loop that follows `position` around its face."""
-        return self.loop_next[position]
+        return int(self._loop_next_array[position])
 
     def loop_edge_vgroups(self, position):
         """(vgroup, vgroup) of the UV edge starting at `position`."""
@@ -713,7 +762,14 @@ class UVTopology:
                 self.loop_to_vgroup[self.next_position(position)])
 
     def vgroup_uv(self, group):
-        uv = self.loops[self.vgroup_loops[group][0]][self.uvl].uv
+        vg = self.__dict__.get('vgroup_loops')
+        if vg is not None:
+            pos = vg[group][0]
+        elif 0 <= group < self.loop_count and self.loop_to_vgroup[group] == group:
+            pos = group
+        else:
+            pos = int(self._vgroup_first_positions(np.asarray([group], dtype=np.int64))[0])
+        uv = self.loops[pos][self.uvl].uv
         return Vector((uv[0], uv[1]))
 
     def set_vgroup_uv(self, group, u, v):
@@ -875,12 +931,20 @@ def selected_uv_edges(context, bm, *, mesh_fallback=True):
             if loop.face.index in visible and not loop.edge.hide and selected_mesh(loop)}
 
 
-def constrained_loops(bm, only_faces=None):
+def constrained_loops(bm, only_faces=None, *, _topo=None):
     """Loop positions whose UV edge carries a constraint."""
     layer = constraint_layer(bm)
     if layer is None:
         return []
-    native = mesh_reader.constrained_loops(bm, layer)
+    native = None
+    if _topo is not None and _topo.bm is bm:
+        cached = getattr(_topo, '_constrained_pairs_cache', None)
+        if cached is not None:
+            native = cached
+    if native is None:
+        native = mesh_reader.constrained_loops(bm, layer)
+        if native is not None and _topo is not None and _topo.bm is bm:
+            _topo._constrained_pairs_cache = native
     if native is not None:
         if only_faces is None:
             return native[0::2]
@@ -1080,6 +1144,14 @@ def project_runs(x, runs, passes=32, tol=1e-13, blend=1.0):
 def vgroup_positions3d(topo, groups=None):
     """{vgroup: Vector} -- every loop of a UV-vertex shares one mesh vertex."""
     out = {}
+    if groups is not None and 'vgroup_loops' not in topo.__dict__ and hasattr(topo, '_vgroup_first_positions'):
+        g_list = list(groups)
+        if not g_list:
+            return out
+        firsts = topo._vgroup_first_positions(np.asarray(g_list, dtype=np.int64)).tolist()
+        for group, pos in zip(g_list, firsts):
+            out[group] = topo.loops[pos].vert.co.copy()
+        return out
     for group in topo.vgroup_loops if groups is None else groups:
         positions = topo.vgroup_loops[group]
         out[group] = topo.loops[positions[0]].vert.co.copy()
@@ -1524,8 +1596,24 @@ def stacked_uv_groups(topo, faces, *, coordinates=None):
         selected, bounds = selected[finite], bounds[finite]
         if len(selected) < 2:
             return {}
-        _, inverse, counts = np.unique(bounds, axis=0, return_inverse=True, return_counts=True)
-        faces = selected[counts[inverse] > 1].tolist()
+        # Fast 1D uint64 row-hash pre-filter (canonicalize -0.0 -> +0.0) before
+        # exact polygon check below; collisions only add harmless candidates.
+        norm = np.ascontiguousarray(bounds + 0.0, dtype=np.float64)
+        u64 = norm.view(np.uint64)
+        h = (u64[:, 0] * np.uint64(0x9e3779b97f4a7c15)
+             ^ u64[:, 1] * np.uint64(0xbf58476d1ce4e5b9)
+             ^ u64[:, 2] * np.uint64(0x94d049bb133111eb)
+             ^ u64[:, 3] * np.uint64(0xd6e8feb86659fd93)
+             ^ u64[:, 4] * np.uint64(0xa5a3564e27f8862d))
+        order = np.argsort(h, kind='quicksort')
+        hs = h[order]
+        dup = np.zeros(len(hs), dtype=np.bool_)
+        same = hs[1:] == hs[:-1]
+        if not np.any(same):
+            return {}
+        dup[:-1] |= same
+        dup[1:] |= same
+        faces = selected[order[dup]].tolist()
         if not faces:
             return {}
     parent, stacked = {}, {}
@@ -2197,13 +2285,20 @@ def boundary_align_runs(topo, faces, limit_deg):
     return group_chains(topo, list(kinds), kinds)
 
 
-def _run_direction_deg(topo, positions):
+def _run_direction_deg(topo, positions, *, _loop_uv=None):
     """Least-squares direction of a run, plus its extent (used as the weight)."""
     points = []
-    for position in positions:
-        for group in topo.loop_edge_vgroups(position):
-            uv = topo.vgroup_uv(group)
-            points.append((uv.x, uv.y))
+    if _loop_uv is not None:
+        for position in positions:
+            p0 = position
+            p1 = topo.next_position(position)
+            points.append((float(_loop_uv[p0, 0]), float(_loop_uv[p0, 1])))
+            points.append((float(_loop_uv[p1, 0]), float(_loop_uv[p1, 1])))
+    else:
+        for position in positions:
+            for group in topo.loop_edge_vgroups(position):
+                uv = topo.vgroup_uv(group)
+                points.append((uv.x, uv.y))
     if len(points) < 2:
         return None, 0.0
     count = float(len(points))
@@ -2218,7 +2313,7 @@ def _run_direction_deg(topo, positions):
     return math.degrees(theta) % 180.0, math.sqrt(cxx + cyy)
 
 
-def estimate_axis_rotation(topo, runs):
+def estimate_axis_rotation(topo, runs, *, _loop_uv=None):
     """Rotation (degrees) that would land every run on its target axis.
 
     Undoing it right after the unwrap is what keeps the solver off a bad local
@@ -2232,7 +2327,7 @@ def estimate_axis_rotation(topo, runs):
     sine = 0.0
     cosine = 0.0
     for kind, positions in runs:
-        angle, weight = _run_direction_deg(topo, positions)
+        angle, weight = _run_direction_deg(topo, positions, _loop_uv=_loop_uv)
         if angle is None or weight <= 0.0:
             continue
         want = 0.0 if kind == C_HORIZONTAL else 90.0
@@ -2271,20 +2366,33 @@ def dominant_border_angle(topo, faces):
     return math.degrees(0.25 * math.atan2(sine, cosine)) % 90.0
 
 
-def rotate_faces_uv(topo, faces, degrees, center=None):
+def rotate_faces_uv(topo, faces, degrees, center=None, *, _loop_uv=None):
     """Rotate about the island centre or its single fixed UV anchor."""
     if abs(degrees) < 1e-9:
         return 0.0
-    if len(faces) == len(topo.bm.faces):
-        loops = topo.loops
-    else:
-        rows = _uv_loops(topo, faces)
-        if not rows:
+    all_faces = len(faces) == len(topo.bm.faces)
+    if _loop_uv is not None:
+        if all_faces:
+            positions = None
+            pts = _loop_uv
+        else:
+            positions = np.flatnonzero(np.isin(topo.loop_faces, list(faces)))
+            if not len(positions):
+                return 0.0
+            pts = _loop_uv[positions]
+        if not len(pts):
             return 0.0
-        loops = [loop for _p, loop in rows]
-    if not loops:
-        return 0.0
-    pts = np.asarray(mesh_reader.read_uv(loops, topo.uvl), dtype=np.float64)
+    else:
+        if all_faces:
+            loops = topo.loops
+        else:
+            rows = _uv_loops(topo, faces)
+            if not rows:
+                return 0.0
+            loops = [loop for _p, loop in rows]
+        if not loops:
+            return 0.0
+        pts = np.asarray(mesh_reader.read_uv(loops, topo.uvl), dtype=np.float64)
     if center is not None:
         cx, cy = float(center[0]), float(center[1])
     else:
@@ -2294,11 +2402,19 @@ def rotate_faces_uv(topo, faces, degrees, center=None):
     dx = pts[:, 0] - cx
     dy = pts[:, 1] - cy
     rotated = np.column_stack((cx + ct * dx - st * dy, cy + st * dx + ct * dy))
-    mesh_reader.write_uv(loops, topo.uvl, rotated)
+    if _loop_uv is not None:
+        with np.errstate(over='ignore', invalid='ignore'):
+            rounded = rotated.astype(np.float32).astype(np.float64)
+        if positions is None:
+            _loop_uv[:] = rounded
+        else:
+            _loop_uv[positions] = rounded
+    else:
+        mesh_reader.write_uv(loops, topo.uvl, rotated)
     return degrees
 
 
-def blend_towards(topo, snapshot, faces, amount):
+def blend_towards(topo, snapshot, faces, amount, *, _loop_uv=None):
     """Pull a face set's UVs back towards `snapshot` by `amount` (0 = untouched).
 
     `snapshot` is a `_loop_uv_snapshot` or `(loop_count, 2)` ndarray. Keyed per loop,
@@ -2307,6 +2423,18 @@ def blend_towards(topo, snapshot, faces, amount):
     amount = max(0.0, min(1.0, float(amount)))
     uvl = topo.uvl
     is_array = isinstance(snapshot, np.ndarray)
+    if _loop_uv is not None and is_array:
+        if len(faces) == len(topo.bm.faces):
+            blended = snapshot + amount * (_loop_uv - snapshot)
+            with np.errstate(over='ignore', invalid='ignore'):
+                _loop_uv[:] = blended.astype(np.float32).astype(np.float64)
+        else:
+            pos = np.flatnonzero(np.isin(topo.loop_faces, list(faces)))
+            if len(pos):
+                blended = snapshot[pos] + amount * (_loop_uv[pos] - snapshot[pos])
+                with np.errstate(over='ignore', invalid='ignore'):
+                    _loop_uv[pos] = blended.astype(np.float32).astype(np.float64)
+        return
     for position, loop in _uv_loops(topo, faces):
         was = snapshot[position] if is_array else snapshot.get(position)
         if was is None:
@@ -2471,7 +2599,7 @@ def _same_uv_bits(left, right):
 
 
 def restore_pose(topo, faces, reference, allow_rotation=True, target_area=0.0,
-                 *, _skip_same_uv=False):
+                 *, _skip_same_uv=False, _loop_uv=None):
     """Move the island back onto its old pose, keeping the new shape.
 
     `reference` is a `_loop_uv_snapshot`. The similarity that best maps the
@@ -2491,8 +2619,23 @@ def restore_pose(topo, faces, reference, allow_rotation=True, target_area=0.0,
     Returns {theta_deg, scale, applied}.
     """
     uvl = topo.uvl
-    if isinstance(reference, np.ndarray):
-        if len(faces) == len(topo.bm.faces):
+    all_faces = len(faces) == len(topo.bm.faces)
+    positions = None
+    loops = None
+    if _loop_uv is not None and isinstance(reference, np.ndarray):
+        if all_faces:
+            P = reference
+            Q = _loop_uv
+        else:
+            positions = np.flatnonzero(np.isin(topo.loop_faces, list(faces)))
+            if len(positions) < 2:
+                return {"applied": False}
+            P = reference[positions]
+            Q = _loop_uv[positions]
+        if len(Q) < 2:
+            return {"applied": False}
+    elif isinstance(reference, np.ndarray):
+        if all_faces:
             loops = topo.loops
             P = reference
         else:
@@ -2533,7 +2676,9 @@ def restore_pose(topo, faces, reference, allow_rotation=True, target_area=0.0,
 
     scale = 1.0
     if target_area > 0.0:
-        if isinstance(reference, np.ndarray) and len(faces) == len(topo.bm.faces):
+        if _loop_uv is not None:
+            have = island_area(topo, faces, coordinates=_loop_uv)
+        elif isinstance(reference, np.ndarray) and all_faces:
             have = island_area(topo, faces, coordinates=Q)
         else:
             have = island_area(topo, faces)
@@ -2543,6 +2688,14 @@ def restore_pose(topo, faces, reference, allow_rotation=True, target_area=0.0,
         scale = 1.0
 
     new_uv = np.column_stack((pc[0] + scale * rx, pc[1] + scale * ry))
+    if _loop_uv is not None:
+        with np.errstate(over='ignore', invalid='ignore'):
+            rounded = new_uv.astype(np.float32).astype(np.float64)
+        if all_faces:
+            _loop_uv[:] = rounded
+        else:
+            _loop_uv[positions] = rounded
+        return {"applied": True, "theta_deg": math.degrees(theta), "scale": scale}
     if _skip_same_uv:
         # Blender stores UVs as float32. Compare the resulting bits, including
         # the sign of zero, before suppressing an otherwise identical write.
@@ -2811,9 +2964,19 @@ def _restore_anchored_area(topo, faces, held, runs, target_area):
     return False
 
 
-def _island_pins(topo, faces, reference=None, *, _has_pins=None):
+def _island_pins(topo, faces, reference=None, *, _has_pins=None, _pinned_positions=None):
     if _has_pins is False:
         return {}
+    if _pinned_positions is not None:
+        if not _pinned_positions:
+            return {}
+        out = {}
+        for p in _pinned_positions:
+            if int(topo.loop_faces[p]) in faces:
+                g = topo.loop_to_vgroup[p]
+                if g not in out:
+                    out[g] = Vector(reference[p]) if reference is not None else topo.vgroup_uv(g).copy()
+        return out
     groups = {topo.loop_to_vgroup[p] for fi in faces
               for p in (topo.loop_pos[l] for l in topo.bm.faces[fi].loops)}
     return {g: Vector(reference[topo.vgroup_loops[g][0]]) if reference is not None
@@ -2833,7 +2996,8 @@ def _rebuild_islands(context, obj, faces, constraint_positions=(),
                     _recovery_orientation=None, _recovery_guarded_faces=(),
                     _quality_before=None, _quality_after=True, _contact_faces=(),
                     _geometry_cache=None, _direct_subspace=False,
-                    _require_positive_det=False, _update_mesh=True, _has_pins=None):
+                    _require_positive_det=False, _update_mesh=True, _has_pins=None,
+                    _loop_uv=None, _pinned_positions=None):
     """Optimize the current parameterization, without resetting its solution."""
     from . import metric
     topo = _topo
@@ -2843,24 +3007,32 @@ def _rebuild_islands(context, obj, faces, constraint_positions=(),
     else:
         bm=topo.bm
     faces=set(faces)
-    reference=np.asarray(mesh_reader.read_uv(topo.loops,topo.uvl),dtype=np.float64)
+    in_mem = (_loop_uv is not None and not fill_holes)
+    reference = (_loop_uv.copy() if in_mem
+                 else np.asarray(mesh_reader.read_uv(topo.loops,topo.uvl),dtype=np.float64))
     before=quality_metrics(topo,faces) if _quality_before is None else _quality_before
     islands=face_islands(topo,faces)
     count=0
     wrote_any=False
     aborted=False
     skip_same_uv = _geometry_cache is not None and not fill_holes
+    all_runs = constraint_runs(bm, topo, constraint_positions) if constraint_positions else []
     for island in islands.values():
         island=set(island)
         area=island_area(topo,island,coordinates=reference)
-        held=_island_pins(topo,island,_has_pins=_has_pins)
+        held=_island_pins(topo,island,reference=reference,_has_pins=_has_pins,_pinned_positions=_pinned_positions)
         held.update(selection_region_pins(topo,island,free_selection_borders,
                     context,respect_uv_selection))
         if fix_boundary:
             for p in selection_border_loops(topo,island):
                 for g in topo.loop_edge_vgroups(p):held[g]=topo.vgroup_uv(g).copy()
-        runs=[(k,p) for k,p in constraint_runs(bm,topo,constraint_positions)
-              if any(topo.loops[i].face.index in island for i in p)]
+        runs=[(k,p) for k,p in all_runs
+              if any(int(topo.loop_faces[i]) in island for i in p)]
+        island_in_mem = (
+            in_mem and not held
+            and not (align_borders and not fix_boundary)
+            and not (runs and _constraint_strength is None and not _direct_subspace)
+        )
         if align_borders and not fix_boundary:
             if align_borders_pre_orient and not held and not runs:
                 angle=dominant_border_angle(topo,island)
@@ -2869,9 +3041,13 @@ def _rebuild_islands(context, obj, faces, constraint_positions=(),
         elif runs and len(held)<=1 and _constraint_strength is None:
             axis=[(k,p) for k,p in runs if k in (C_HORIZONTAL,C_VERTICAL)]
             if axis:
-                rotate_faces_uv(topo,island,estimate_axis_rotation(topo,axis),
-                                center=next(iter(held.values())) if held else None)
-                land_uv_groups(topo,held,island)
+                if island_in_mem:
+                    rotate_faces_uv(topo,island,estimate_axis_rotation(topo,axis,_loop_uv=_loop_uv),
+                                    center=next(iter(held.values())) if held else None,_loop_uv=_loop_uv)
+                else:
+                    rotate_faces_uv(topo,island,estimate_axis_rotation(topo,axis),
+                                    center=next(iter(held.values())) if held else None)
+                    land_uv_groups(topo,held,island)
         if _geometry_cache is None or fill_holes:
             geometry=metric._prepare_geometry(__import__(__name__,fromlist=['']),topo,island)
         else:
@@ -2907,6 +3083,37 @@ def _rebuild_islands(context, obj, faces, constraint_positions=(),
             topo=UVTopology(bm,uv_layer(bm))
             context.scene.tool_settings.use_uv_select_sync=sync
             geometry=metric._prepare_geometry(__import__(__name__,fromlist=['']),topo,island)
+        if island_in_mem and geometry is not None:
+            x_in = _loop_uv[geometry['representatives']]
+            n, _, solved = metric.solve(__import__(__name__,fromlist=['']),topo,island,held,runs,
+                optimize_iterations,angle_length=angle_distance_mix,
+                use_density_map=use_density_map,auto=auto_iterations,
+                prevent_flips=(prevent_flips or _require_positive_det),
+                prevent_overlap=(prevent_overlap or not island.isdisjoint(_recovery_guarded_faces)
+                                 or not island.isdisjoint(_contact_faces)),
+                overlap_space=overlap_space if prevent_overlap else 0.,free_selection_borders=free_selection_borders,
+                constraint_strength=_constraint_strength,_geometry=geometry,
+                _reference_sign=(next((_recovery_orientation[fi] for fi in island
+                                       if fi in _recovery_orientation),None)
+                                 if _recovery_orientation else None),
+                _coordinates=x_in,
+                _contact_barrier=not island.isdisjoint(_contact_faces),
+                _skip_same_uv=skip_same_uv)
+            if _direct_subspace and n == 0:
+                aborted=True
+                break
+            if n > 0:
+                _loop_uv[geometry['write_positions']] = solved[geometry['write_idx']]
+                wrote_any=True
+            count+=n
+            if mix<1:blend_towards(topo,reference,island,mix,_loop_uv=_loop_uv)
+            target=mesh_area3d(topo,island) if keep_metric else area
+            restore_pose(topo,island,reference,allow_rotation=False,
+                         target_area=target,_skip_same_uv=skip_same_uv,_loop_uv=_loop_uv)
+            continue
+        if in_mem:
+            # Fallback to live BMesh for held/aligned islands; sync current in-memory buffer first
+            mesh_reader.write_uv(topo.loops, topo.uvl, _loop_uv)
         n,_=metric.solve(__import__(__name__,fromlist=['']),topo,island,held,runs,
             optimize_iterations,angle_length=angle_distance_mix,
             use_density_map=use_density_map,auto=auto_iterations,
@@ -2936,10 +3143,12 @@ def _rebuild_islands(context, obj, faces, constraint_positions=(),
             land_uv_groups(topo,held,island)
             if not keep_metric:
                 _restore_anchored_area(topo,island,held,runs,area)
+        if in_mem:
+            _loop_uv[:] = np.asarray(mesh_reader.read_uv(topo.loops, topo.uvl), dtype=np.float64)
     if aborted:
         return count,0,dict(islands=len(islands),before=before,after=None,
                               aborted_projection=True,wrote_any=wrote_any)
-    if _update_mesh:
+    if _update_mesh and not in_mem:
         bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
     return count,0,dict(islands=len(islands),before=before,
                         after=quality_metrics(topo,faces) if _quality_after else None)
@@ -3024,14 +3233,18 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
     all_faces = len(faces) == len(bm.faces)
     tri_faces, tri_loops = topo._triangle_arrays()
     if all_faces:
-        triangle_positions = [pos for _, pos in topo.triangle_rows()]
         triangle_indices = tri_loops
         tri_faces_sel = tri_faces
     else:
         tri_mask = np.isin(tri_faces, sorted(faces))
-        triangle_positions = [pos for fi, pos in topo.triangle_rows() if fi in faces]
         triangle_indices = tri_loops[tri_mask]
         tri_faces_sel = tri_faces[tri_mask]
+    triangle_positions_cache = None
+    def get_triangle_positions():
+        nonlocal triangle_positions_cache
+        if triangle_positions_cache is None:
+            triangle_positions_cache = [tuple(row) for row in triangle_indices.tolist()]
+        return triangle_positions_cache
     old_triangles = (saved_array[triangle_indices] if len(triangle_indices) else
                      np.empty((0, 3, 2), dtype=np.float64))
     old_edges = old_triangles[:, 1:] - old_triangles[:, :1]
@@ -3040,7 +3253,7 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
     expected_orientation = np.sign(old_cross)
     fold_candidates = ({} if settings.get('prevent_flips', False) or
                        not (np.any(old_cross > 2e-14) and np.any(old_cross < -2e-14)) else
-                       safety.folded_face_candidates(topo, triangle_positions, old_cross, saved,
+                       safety.folded_face_candidates(topo, triangle_indices, old_cross, saved,
                                                      _tri_faces=tri_faces_sel))
     pins = mesh_reader.read_pins(topo.loops, uvl)
     outside_positions = ([] if all_faces else
@@ -3073,8 +3286,9 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
     original_areas = {root: island_area(topo, island, coordinates=saved_array)
                       for root, island in input_islands.items()}
     has_any_pins = b'\x01' in pins
-    fixed_positions = (set(np.flatnonzero(np.frombuffer(pins, dtype=np.uint8)).tolist())
-                       if has_any_pins else set())
+    pinned_positions = (set(np.flatnonzero(np.frombuffer(pins, dtype=np.uint8)).tolist())
+                        if has_any_pins else set())
+    fixed_positions = set(pinned_positions)
     for island in input_islands.values():
         for g in selection_region_pins(topo,island,settings.get('free_selection_borders',False),
                                       context,settings.get('respect_uv_selection',True)):
@@ -3087,10 +3301,12 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
 
     fixed_groups = sorted({topo.loop_to_vgroup[p] for p in fixed_positions
                            if all_faces or int(topo.loop_faces[p]) in faces})
-    fixed_details = [dict(uv=saved_array[topo.vgroup_loops[g][0]].tolist(),
-                         loop_positions=list(topo.vgroup_loops[g]),
-                         mesh_vertex=topo.loops[topo.vgroup_loops[g][0]].vert.index)
-                     for g in fixed_groups]
+    fixed_group_set = set(fixed_groups)
+    def build_fixed_details():
+        return [dict(uv=saved_array[topo.vgroup_loops[g][0]].tolist(),
+                     loop_positions=list(topo.vgroup_loops[g]),
+                     mesh_vertex=topo.loops[topo.vgroup_loops[g][0]].vert.index)
+                for g in fixed_groups]
 
     if settings.get('fix_boundary'):
         layer=constraint_layer(bm)
@@ -3113,18 +3329,22 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
     conflicts = 0
     conflict_points = []
     if fixed_positions:
+        fixed_rep = {}
+        for p in fixed_positions:
+            g = topo.loop_to_vgroup[p]
+            if g not in fixed_rep:
+                fixed_rep[g] = p
         for kind, positions in runs_all:
             if kind not in (C_HORIZONTAL, C_VERTICAL):
                 continue
             groups = {g for p in positions for g in topo.loop_edge_vgroups(p)}
             axis = 1 if kind == C_HORIZONTAL else 0
-            pinned_groups = [g for g in groups
-                             if any(p in fixed_positions for p in topo.vgroup_loops[g])]
-            values = [float(saved_array[topo.vgroup_loops[g][0], axis]) for g in pinned_groups]
+            pinned_groups = [g for g in groups if g in fixed_rep]
+            values = [float(saved_array[fixed_rep[g], axis]) for g in pinned_groups]
             if values and max(values)-min(values) > 2e-7:
                 conflicts += 1
-                for g in (min(pinned_groups,key=lambda g:float(saved_array[topo.vgroup_loops[g][0], axis])),
-                          max(pinned_groups,key=lambda g:float(saved_array[topo.vgroup_loops[g][0], axis]))):
+                for g in (min(pinned_groups,key=lambda g:float(saved_array[fixed_rep[g], axis])),
+                          max(pinned_groups,key=lambda g:float(saved_array[fixed_rep[g], axis]))):
                     conflict_points.append(dict(uv=saved_array[topo.vgroup_loops[g][0]].tolist(),
                         loop_positions=list(topo.vgroup_loops[g]),
                         mesh_vertex=topo.loops[topo.vgroup_loops[g][0]].vert.index))
@@ -3201,7 +3421,7 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
         repaired = []
         if not orientation_valid and fold_candidates:
             bad = np.flatnonzero(oriented & ((expected_orientation*cross <= 0) | (np.abs(cross) <= 2e-14)))
-            changed_faces = {topo.loops[triangle_positions[i][0]].face.index for i in bad}
+            changed_faces = set(tri_faces_sel[bad].tolist())
             for fi in sorted(changed_faces):
                 if fi not in fold_candidates:
                     break
@@ -3293,12 +3513,16 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
         if clear_layout:
             trial_layout = None
 
-    def restore(value=None, *, _skip_same_uv=False):
+    def restore(value=None, *, _skip_same_uv=False, _use_topo=False):
         release_trial(clear_layout=True)
-        mesh = bmesh.from_edit_mesh(obj.data)
-        prepare_bm(mesh)
-        layer = uv_layer(mesh)
-        loops = loops_in_order(mesh)
+        if _use_topo and topo is not None and getattr(topo.bm, 'is_valid', False):
+            layer = topo.uvl
+            loops = topo.loops
+        else:
+            mesh = bmesh.from_edit_mesh(obj.data)
+            prepare_bm(mesh)
+            layer = uv_layer(mesh)
+            loops = loops_in_order(mesh)
         target = saved if value is None else value
         if _skip_same_uv and _same_uv_bits(mesh_reader.read_uv(loops, layer), target):
             return
@@ -3328,7 +3552,7 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
         if fixed_positions:
             p = np.asarray(sorted(fixed_positions), dtype=np.int64)
             value[p] = saved_array[p]
-        trial = probe._trial_snapshot(value, triangle_positions, len(saved), _layout=trial_layout)
+        trial = probe._trial_snapshot(value, get_triangle_positions(), len(saved), _layout=trial_layout)
         if trial is None:
             trial_layout = None
             coordinates, health, triangles = capture_health(topo, value)
@@ -3431,12 +3655,15 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
                             and all(k in (C_HORIZONTAL, C_VERTICAL)
                                     for k, _ in constraint_runs(bm, topo, constraint_positions)))
         fast_subspace = bool(not contact_faces and allow_exact_snap)
-        warm_values = seed_values if seed_values is not None else saved
+        warm_values = np.array(seed_values if seed_values is not None else saved_array, dtype=np.float64, copy=True)
         warm_deviation = initial_deviation
         require_pos = bool(settings.get('prevent_flips', False) or healthy_input)
+        use_mem_trials = (prepared_geometry is not None and not fixed_positions
+                          and not settings.get('fix_boundary', False)
+                          and not settings.get('align_borders', False))
 
         def fallback_values():
-            return (seed_values if seed_values is not None else saved) if best_values is None else best_values
+            return (seed_values if seed_values is not None else saved_array) if best_values is None else best_values
 
         def read_loop_tuples():
             return np.array(mesh_reader.read_uv(topo.loops, topo.uvl), dtype=np.float64, copy=True)
@@ -3449,17 +3676,32 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
             trial_settings = dict(settings, _contact_faces=c_faces)
             if override_overlap is not None:
                 trial_settings['prevent_overlap'] = override_overlap
-            guarded = _rebuild_islands(context, obj, faces, constraint_positions,
-                _topo=topo, _constraint_strength=None, _quality_before=quality_before,
-                _quality_after=False, _geometry_cache=prepared_geometry,
-                _direct_subspace=True, _require_positive_det=req_pos,
-                _update_mesh=False, _has_pins=has_any_pins,
-                **trial_settings)
-            if guarded[2].get('aborted_projection'):
-                if guarded[2].get('wrote_any'):
-                    restore(warm_values, _skip_same_uv=True)
-                return False
-            trial_uv = read_loop_tuples()
+            if use_mem_trials:
+                trial_uv = warm_values.copy()
+                guarded = _rebuild_islands(context, obj, faces, constraint_positions,
+                    _topo=topo, _constraint_strength=None, _quality_before=quality_before,
+                    _quality_after=False, _geometry_cache=prepared_geometry,
+                    _direct_subspace=True, _require_positive_det=req_pos,
+                    _update_mesh=False, _has_pins=has_any_pins,
+                    _loop_uv=trial_uv, _pinned_positions=pinned_positions,
+                    **trial_settings)
+                if guarded[2].get('aborted_projection'):
+                    if not guarded[2].get('wrote_any'):
+                        warm_values = trial_uv
+                    return False
+            else:
+                guarded = _rebuild_islands(context, obj, faces, constraint_positions,
+                    _topo=topo, _constraint_strength=None, _quality_before=quality_before,
+                    _quality_after=False, _geometry_cache=prepared_geometry,
+                    _direct_subspace=True, _require_positive_det=req_pos,
+                    _update_mesh=False, _has_pins=has_any_pins,
+                    _pinned_positions=pinned_positions,
+                    **trial_settings)
+                if guarded[2].get('aborted_projection'):
+                    if guarded[2].get('wrote_any'):
+                        restore(warm_values, _skip_same_uv=True)
+                    return False
+                trial_uv = read_loop_tuples()
             coordinates, health, triangles = capture_health(topo, trial_uv)
             ok = valid(topo, health, coordinates, triangles, trial_uv)
             if ok and (contact_faces or override_overlap is False):
@@ -3480,7 +3722,8 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
                     guarded[2]['input_recovery'] = recovery_report
                 best_result = guarded[0], health['flips'], guarded[2]
                 return not health['constraints_limited']
-            restore(warm_values, _skip_same_uv=prepared_geometry is not None)
+            if not use_mem_trials:
+                restore(warm_values, _skip_same_uv=prepared_geometry is not None)
             return False
 
         if fast_subspace and try_exact_subspace():
@@ -3494,19 +3737,42 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
         for stage, strength in enumerate(strengths):
             if medium_probe and probe_accepted and stage in (1, 2):
                 continue
-            guarded = _rebuild_islands(context, obj, faces, constraint_positions,
-                _topo=topo, _constraint_strength=strength,_quality_before=quality_before,
-                _quality_after=False, _geometry_cache=prepared_geometry,
-                _update_mesh=False, _has_pins=has_any_pins, **dict(settings, _contact_faces=contact_faces))
-            if guarded[0] == 0 and warm_values is not fallback_values():
-                warm_values = fallback_values()
-                warm_deviation = best_deviation
-                restore(warm_values, _skip_same_uv=prepared_geometry is not None)
+            if use_mem_trials:
+                trial_uv = warm_values.copy()
                 guarded = _rebuild_islands(context, obj, faces, constraint_positions,
                     _topo=topo, _constraint_strength=strength,_quality_before=quality_before,
                     _quality_after=False, _geometry_cache=prepared_geometry,
-                    _update_mesh=False, _has_pins=has_any_pins, **dict(settings, _contact_faces=contact_faces))
-            trial_uv = read_loop_tuples()
+                    _update_mesh=False, _has_pins=has_any_pins,
+                    _loop_uv=trial_uv, _pinned_positions=pinned_positions,
+                    **dict(settings, _contact_faces=contact_faces))
+                if guarded[0] == 0 and warm_values is not fallback_values():
+                    warm_values = np.array(fallback_values(), dtype=np.float64, copy=True)
+                    warm_deviation = best_deviation
+                    trial_uv = warm_values.copy()
+                    guarded = _rebuild_islands(context, obj, faces, constraint_positions,
+                        _topo=topo, _constraint_strength=strength,_quality_before=quality_before,
+                        _quality_after=False, _geometry_cache=prepared_geometry,
+                        _update_mesh=False, _has_pins=has_any_pins,
+                        _loop_uv=trial_uv, _pinned_positions=pinned_positions,
+                        **dict(settings, _contact_faces=contact_faces))
+            else:
+                guarded = _rebuild_islands(context, obj, faces, constraint_positions,
+                    _topo=topo, _constraint_strength=strength,_quality_before=quality_before,
+                    _quality_after=False, _geometry_cache=prepared_geometry,
+                    _update_mesh=False, _has_pins=has_any_pins,
+                    _pinned_positions=pinned_positions,
+                    **dict(settings, _contact_faces=contact_faces))
+                if guarded[0] == 0 and warm_values is not fallback_values():
+                    warm_values = fallback_values()
+                    warm_deviation = best_deviation
+                    restore(warm_values, _skip_same_uv=prepared_geometry is not None)
+                    guarded = _rebuild_islands(context, obj, faces, constraint_positions,
+                        _topo=topo, _constraint_strength=strength,_quality_before=quality_before,
+                        _quality_after=False, _geometry_cache=prepared_geometry,
+                        _update_mesh=False, _has_pins=has_any_pins,
+                        _pinned_positions=pinned_positions,
+                        **dict(settings, _contact_faces=contact_faces))
+                trial_uv = read_loop_tuples()
             coordinates, health, triangles = capture_health(topo, trial_uv)
             ok = valid(topo, health, coordinates, triangles, trial_uv)
             accepted = ok and health['max_deviation'] < best_deviation
@@ -3551,14 +3817,16 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
                 # A weak penalty can first improve distortion while its
                 # worst constrained edge gets worse. Retry the stronger
                 # penalty from the last accepted state, not this trial.
-                restore(warm_values, _skip_same_uv=prepared_geometry is not None)
-        if not medium_probe and best_result is None:
+                if not use_mem_trials:
+                    restore(warm_values, _skip_same_uv=prepared_geometry is not None)
+        if not medium_probe and best_result is None and not use_mem_trials:
             restore(seed_values if seed_values is not None else saved,
                     _skip_same_uv=prepared_geometry is not None)
         if (medium_probe and probe_accepted and (best_result is None or
                 best_result[2]['health'].get('constraints_limited', False))):
             # Do not publish a merely partial fast-path continuation.
-            restore(seed_values if seed_values is not None else saved)
+            if not use_mem_trials:
+                restore(seed_values if seed_values is not None else saved)
             return protected_trials(initial_deviation, _allow_medium=False)
         return best_values, best_result
 
@@ -3574,8 +3842,9 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
             recalled = recovery.recall(module, topo, faces, constraint_positions,
                                       fixed_positions, saved, pins, settings, _recovered)
             # Private synchronous handoff: no UV/topology writes since this
-            # probe captured saved. Partial/multiple charts keep fresh probes.
-            initial_probe = ((probe, saved) if not recalled and len(input_islands) == 1
+            # probe captured saved. Allow multi-island reuse when every target
+            # island is a complete UV island and probe has no static peers.
+            initial_probe = ((probe, saved) if not recalled
                 and not probe.check_other_islands and not probe.static
                 and all(len(island) == len(topo.island_faces[root])
                         for root, island in input_islands.items()) else None)
@@ -3604,15 +3873,17 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
                     and all(kind in (C_HORIZONTAL, C_VERTICAL)
                             for kind, _ in constraint_runs(bm, topo, constraint_positions))):
                 from . import native_engine
-                if native_engine.supports_contact(len(triangle_positions)):
+                if native_engine.supports_contact(len(triangle_indices)):
                     contact_eligible = faces.copy()
             if recalled or recovery_plan['charts']:
+                reused_seed_topo = False
                 if recalled:
                     # This is a fresh topology after the caller restored the
                     # exact original input. No native operator runs here.
                     mesh_reader.write_uv(topo.loops, uvl, recalled['seed'])
                     bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
-                    topo.refresh_uv()
+                    topo.refresh_uv(_coordinates=recalled['seed'])
+                    reused_seed_topo = True
                     recovery_report = recalled['report']
                 else:
                     prepared = recovery.prepare(module, topo, recovery_plan, fixed_positions)
@@ -3628,6 +3899,7 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
                         topo = topo_box.pop()
                         bm = topo.bm
                         uvl = topo.uvl
+                        reused_seed_topo = True
                     else:
                         bm = bmesh.from_edit_mesh(obj.data)
                         uvl = uv_layer(bm)
@@ -3640,6 +3912,7 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
                     bm = bmesh.from_edit_mesh(obj.data)
                     uvl = uv_layer(bm)
                     topo = UVTopology(bm, uvl)
+                    reused_seed_topo = False
                     recovery_report['repaired'] = []
                     # A failed native seed does not make a known input fold an
                     # intentional per-triangle mirror. Let the existing metric
@@ -3647,18 +3920,22 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
                     orientation = {fi: chart['sign'] for chart in recovery_plan['charts']
                                    for fi in chart['faces']}
                     settings = dict(settings, _recovery_orientation=orientation)
-                    for i, tri in enumerate(triangle_positions):
-                        sign = orientation.get(topo.loops[tri[0]].face.index)
+                    for i, fi in enumerate(tri_faces_sel.tolist()):
+                        sign = orientation.get(fi)
                         if sign is not None:
                             expected_orientation[i] = sign
                             oriented[i] = True
                 for chart in recovery_report['repaired']:
                     repaired_faces = set(chart['faces'])
-                    for i, tri in enumerate(triangle_positions):
-                        if topo.loops[tri[0]].face.index in repaired_faces:
-                            expected_orientation[i] = chart['sign']
-                            oriented[i] = True
-                            healthy_mask[i] = True
+                    if all_faces and len(repaired_faces) == len(bm.faces):
+                        expected_orientation[:] = chart['sign']
+                        oriented[:] = True
+                        healthy_mask[:] = True
+                    else:
+                        rmask = np.isin(tri_faces_sel, chart['faces'])
+                        expected_orientation[rmask] = chart['sign']
+                        oriented[rmask] = True
+                        healthy_mask[rmask] = True
                     for root, island in face_islands(topo, faces).items():
                         if set(island) == repaired_faces:
                             # A fully pinned outline fixes its signed area.
@@ -3667,7 +3944,10 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
                             original_areas[root] = chart['area']
                 if recovery_report['repaired']:
                     healthy_input=bool(np.any(healthy_mask))
-                    seed_values = np.array(mesh_reader.read_uv(topo.loops, topo.uvl), dtype=np.float64, copy=True)
+                    if reused_seed_topo and isinstance(topo.initial_uv, np.ndarray):
+                        seed_values = topo.initial_uv.astype(np.float64, copy=True)
+                    else:
+                        seed_values = np.array(mesh_reader.read_uv(topo.loops, topo.uvl), dtype=np.float64, copy=True)
                     # Preserve the recovered chart's embedding through the
                     # final solve. This guards only its own boundary; the
                     # user's cross-island overlap option stays independent.
@@ -3679,7 +3959,10 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
         initial_deviation = before['max_deviation']
         recovery_guard = bool(settings.get('_recovery_guarded_faces'))
         if recovery_guard:
-            initial_deviation = max(initial_deviation, probe.measure(topo)['max_deviation'])
+            initial_deviation = max(
+                initial_deviation,
+                probe.measure(topo, loop_coordinates=seed_values)['max_deviation'],
+            )
         if (reusable and initial_deviation > .05 and
                 (recovery_guard or settings.get('prevent_flips', False) or settings.get('prevent_overlap', False))):
             # Increase the constraint penalty inside the protected optimization.
@@ -3693,8 +3976,7 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
             finally:
                 contact_faces.clear()
             if best_result is not None:
-                restore(best_values, _skip_same_uv=True)
-                bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+                restore(best_values, _skip_same_uv=False, _use_topo=True)
                 best_result[2]['after'] = quality_metrics(topo, faces) if _report_quality else {}
                 return best_result
             if seed_values is None:
@@ -3709,31 +3991,67 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
         from . import native_engine
         guarded_clean = bool(
             reusable and clean_relaxation and not constraint_positions
-            and len(triangle_positions) >= native_engine._GPU_MIN_TRIANGLES)
+            and len(triangle_indices) >= native_engine._GPU_MIN_TRIANGLES)
         run_settings = (dict(settings, prevent_overlap=True) if guarded_clean
                         else settings)
-        result = _rebuild_islands(context, obj, faces, constraint_positions,
-                                  _topo=topo if reusable else None,_quality_before=quality_before,
-                                  _quality_after=False, _has_pins=has_any_pins, **run_settings)
-        if recovery_report is not None:
-            result[2]['input_recovery'] = recovery_report
-            result[2]['before'] = quality_before
-        if not reusable:
-            bm = bmesh.from_edit_mesh(obj.data)
-            prepare_bm(bm)
-            topo = UVTopology(bm, uv_layer(bm))
-        coordinates, after, triangles = capture_health(topo)
-        valid_after = valid(topo, after, coordinates, triangles)
-        if guarded_clean and not valid_after:
-            restore()
+        single_in_mem = (reusable and not fixed_positions and not constraint_positions
+                         and not settings.get('fix_boundary', False)
+                         and not settings.get('align_borders', False))
+        if single_in_mem:
+            single_uv = (seed_values.copy() if seed_values is not None else saved_array.copy())
             result = _rebuild_islands(context, obj, faces, constraint_positions,
                                       _topo=topo, _quality_before=quality_before,
-                                      _quality_after=False, _has_pins=has_any_pins, **settings)
+                                      _quality_after=False, _has_pins=has_any_pins,
+                                      _loop_uv=single_uv, _pinned_positions=pinned_positions,
+                                      **run_settings)
             if recovery_report is not None:
                 result[2]['input_recovery'] = recovery_report
                 result[2]['before'] = quality_before
+            coordinates, after, triangles = capture_health(topo, single_uv)
+            valid_after = valid(topo, after, coordinates, triangles, single_uv)
+            if guarded_clean and not valid_after:
+                single_uv = (seed_values.copy() if seed_values is not None else saved_array.copy())
+                result = _rebuild_islands(context, obj, faces, constraint_positions,
+                                          _topo=topo, _quality_before=quality_before,
+                                          _quality_after=False, _has_pins=has_any_pins,
+                                          _loop_uv=single_uv, _pinned_positions=pinned_positions,
+                                          **settings)
+                if recovery_report is not None:
+                    result[2]['input_recovery'] = recovery_report
+                    result[2]['before'] = quality_before
+                coordinates, after, triangles = capture_health(topo, single_uv)
+                valid_after = valid(topo, after, coordinates, triangles, single_uv)
+            if valid_after:
+                if len(probe.target_positions) == topo.loop_count:
+                    mesh_reader.write_uv(topo.loops, topo.uvl, single_uv)
+                else:
+                    mesh_reader.write_uv_indexed(topo.loops, topo.uvl, probe.target_positions, single_uv[probe.target_positions])
+                bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+        else:
+            result = _rebuild_islands(context, obj, faces, constraint_positions,
+                                      _topo=topo if reusable else None,_quality_before=quality_before,
+                                      _quality_after=False, _has_pins=has_any_pins,
+                                      _pinned_positions=pinned_positions, **run_settings)
+            if recovery_report is not None:
+                result[2]['input_recovery'] = recovery_report
+                result[2]['before'] = quality_before
+            if not reusable:
+                bm = bmesh.from_edit_mesh(obj.data)
+                prepare_bm(bm)
+                topo = UVTopology(bm, uv_layer(bm))
             coordinates, after, triangles = capture_health(topo)
             valid_after = valid(topo, after, coordinates, triangles)
+            if guarded_clean and not valid_after:
+                restore()
+                result = _rebuild_islands(context, obj, faces, constraint_positions,
+                                          _topo=topo, _quality_before=quality_before,
+                                          _quality_after=False, _has_pins=has_any_pins,
+                                          _pinned_positions=pinned_positions, **settings)
+                if recovery_report is not None:
+                    result[2]['input_recovery'] = recovery_report
+                    result[2]['before'] = quality_before
+                coordinates, after, triangles = capture_health(topo)
+                valid_after = valid(topo, after, coordinates, triangles)
         if valid_after:
             if contact_eligible:
                 overlap = probe.check_overlaps(topo, include_existing=True, coordinates=coordinates)
@@ -3806,7 +4124,8 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
         # Otherwise the last fallback replaces the useful candidate and can
         # turn a partially blocked optimize into an unchanged rollback.
         if not settings.get('keep_metric') and before['max_deviation'] <= 0.05 and before['zero_edges'] == 0:
-            candidate = np.array(mesh_reader.read_uv(topo.loops, topo.uvl), dtype=np.float64, copy=True)
+            candidate = (single_uv if single_in_mem
+                         else np.array(mesh_reader.read_uv(topo.loops, topo.uvl), dtype=np.float64, copy=True))
             for attempt in range(1, 13):
                 alpha = 0.5 ** attempt
                 value, coordinates, health, triangles = interpolation(candidate, alpha, range(len(saved)))
@@ -3976,10 +4295,10 @@ def _checked_rebuild_body(context, obj, faces, constraint_positions=(),
             conflict_info = dict(conflicts=len(collapsed),
                                  conflict_faces=sorted(collapsed))
         underlying_reason = reason
-        if fixed_details and reason in ('triangle_orientation', 'constraint_residual',
+        if fixed_groups and reason in ('triangle_orientation', 'constraint_residual',
                                        'no_feasible_result', 'constraint_triangle_conflict'):
             reason = 'pinned_layout_rejected'
-            conflict_info.update(fixed_points=fixed_details,
+            conflict_info.update(fixed_points=build_fixed_details(),
                                  underlying_reason=underlying_reason)
         return 0, before['flips'], dict(rejected=True, health=after,
                                       reason=reason, **conflict_info,

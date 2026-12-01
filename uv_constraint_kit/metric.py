@@ -79,7 +79,7 @@ def _axis_sets(arrays, held):
 
 def _prepare_geometry(core, topo, faces, shared_uv_groups=None):
     """Prepare immutable 3D frames for one solve or boundary continuation."""
-    if len(faces) >= 4096 and not shared_uv_groups and hasattr(topo, '_triangle_arrays'):
+    if not shared_uv_groups and hasattr(topo, '_triangle_arrays'):
         tri_faces, tri_loops = topo._triangle_arrays()
         if len(faces) == len(topo.bm.faces):
             sel_loops = tri_loops
@@ -87,21 +87,34 @@ def _prepare_geometry(core, topo, faces, shared_uv_groups=None):
             sel_loops = tri_loops[np.isin(tri_faces, sorted(faces))]
         if not len(sel_loops):
             return None
-        g = np.asarray(topo.loop_to_vgroup, dtype=np.int64)
+        g = topo._vgroup_array() if hasattr(topo, '_vgroup_array') else np.asarray(topo.loop_to_vgroup, dtype=np.int64)
         tri_g = g[sel_loops]
         distinct = (tri_g[:, 0] != tri_g[:, 1]) & (tri_g[:, 0] != tri_g[:, 2]) & (tri_g[:, 1] != tri_g[:, 2])
         tri_g = tri_g[distinct]
         if not len(tri_g):
             return None
-        groups_arr, inv_flat = np.unique(tri_g, return_inverse=True)
+        nl = topo.loop_count
+        g_min = int(tri_g.min())
+        g_max = int(tri_g.max())
+        if g_min >= 0 and g_max < nl:
+            seen_g = np.zeros(nl, dtype=np.bool_)
+            seen_g[tri_g.ravel()] = True
+            groups_arr = np.flatnonzero(seen_g).astype(np.int64, copy=False)
+            lut = np.full(nl, -1, dtype=np.int32)
+            lut[groups_arr] = np.arange(len(groups_arr), dtype=np.int32)
+            tri_idx = lut[tri_g].astype(np.int64, copy=False)
+        else:
+            lut = None
+            groups_arr, inv_flat = np.unique(tri_g, return_inverse=True)
+            tri_idx = inv_flat.reshape(-1, 3)
         groups = groups_arr.tolist()
-        tri_idx = inv_flat.reshape(-1, 3)
         index = {gr: i for i, gr in enumerate(groups)}
         representatives = (topo._vgroup_first_positions(groups_arr).tolist()
                            if hasattr(topo, '_vgroup_first_positions')
                            else [topo.vgroup_loops[gr][0] for gr in groups])
         rep_loops = [topo.loops[p] for p in representatives]
-        prepared = native_engine.triangle_frames([loop.vert.co for loop in rep_loops], tri_idx)
+        rep_co = core.mesh_reader.read_vert_co(rep_loops) if hasattr(core.mesh_reader, 'read_vert_co') else [loop.vert.co for loop in rep_loops]
+        prepared = native_engine.triangle_frames(rep_co, tri_idx)
         if prepared is not None:
             frames, eligible = prepared
             del prepared
@@ -120,27 +133,36 @@ def _prepare_geometry(core, topo, faces, shared_uv_groups=None):
             tri = np.asarray(tri_arr, dtype=np.int64)[valid]
             local, areas = local[valid], areas[valid]
             group_triangles = group_triangles_arr[valid]
-            reference = np.asarray([topo.initial_uv[p] for p in representatives], dtype=float)[tri]
+            inv_unit = np.linalg.inv(local)
+            init_uv = np.asarray(topo.initial_uv, dtype=float)
+            reference = init_uv[representatives][tri]
             a, b = reference[:, 1] - reference[:, 0], reference[:, 2] - reference[:, 0]
             reference_signed = a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]
             all_faces = len(faces) == len(topo.bm.faces)
-            pos = np.arange(topo.loop_count, dtype=np.int64) if all_faces else np.flatnonzero(np.isin(topo.loop_faces, list(faces)))
+            pos = np.arange(nl, dtype=np.int64) if all_faces else np.flatnonzero(np.isin(topo.loop_faces, list(faces)))
             pg = g[pos]
-            idx = np.searchsorted(groups_arr, pg)
-            in_set = (idx < len(groups_arr)) & (groups_arr[np.minimum(idx, len(groups_arr) - 1)] == pg)
+            if lut is not None and len(pg) and int(pg.min()) >= 0 and int(pg.max()) < nl:
+                mapped = lut[pg]
+                in_set = mapped >= 0
+                idx = mapped
+            else:
+                idx = np.searchsorted(groups_arr, pg)
+                in_set = (idx < len(groups_arr)) & (groups_arr[np.minimum(idx, len(groups_arr) - 1)] == pg)
             if all_faces and np.all(in_set):
                 write_loops = topo.loops
+                write_positions = pos
                 write_idx = idx.astype(np.intp, copy=False)
             else:
                 valid_pos = pos[in_set]
                 write_loops = [topo.loops[p] for p in valid_pos.tolist()]
+                write_positions = valid_pos
                 write_idx = idx[in_set].astype(np.intp, copy=False)
             return dict(topo=topo, faces=frozenset(faces), groups=groups, index=index,
-                        tri=tri, local=local, inv_unit=np.linalg.inv(local), areas=areas,
+                        tri=tri, local=local, inv_unit=inv_unit, areas=areas,
                         group_triangles=group_triangles, representatives=representatives,
                         rep_loops=rep_loops, reference_signed=reference_signed,
                         weights=areas/areas.sum(), write_targets=None,
-                        write_loops=write_loops, write_idx=write_idx)
+                        write_loops=write_loops, write_positions=write_positions, write_idx=write_idx)
 
     triangles = core.triangles_for_faces(topo, faces)
     groups = sorted({g for tri in triangles for g in tri})
@@ -193,13 +215,14 @@ def _prepare_geometry(core, topo, faces, shared_uv_groups=None):
     inv_unit = np.linalg.inv(local)
     rep_loops = [topo.loops[p] for p in representatives]
     write_loops = [topo.loops[pos] for pos, _ in write_targets]
+    write_positions = np.asarray([pos for pos, _ in write_targets], dtype=np.int64)
     write_idx = np.asarray([i for _, i in write_targets], dtype=np.intp)
     return dict(topo=topo, faces=frozenset(faces), groups=groups, index=index,
                 tri=tri, local=local, inv_unit=inv_unit, areas=areas,
                 group_triangles=group_triangles, representatives=representatives,
                 rep_loops=rep_loops, reference_signed=reference_signed,
                 weights=areas/areas.sum(), write_targets=write_targets,
-                write_loops=write_loops, write_idx=write_idx)
+                write_loops=write_loops, write_positions=write_positions, write_idx=write_idx)
 
 
 def solve(core, topo, faces, fixed, runs, iterations, angle_length=1.0,
@@ -247,7 +270,7 @@ def solve(core, topo, faces, fixed, runs, iterations, angle_length=1.0,
     density = np.sqrt(np.abs(signed).sum()*.5/areas.sum())
     scale = max(density, 1e-12)
     density_layer = topo.bm.faces.layers.float.get('uvck_density') if use_density_map else None
-    if not density_layer and len(tri) >= 32768:
+    if not density_layer and len(tri) >= 4096:
         inv = _geometry['inv_unit'] / scale
         inv[:, :, 1] *= signs[:, None]
     else:

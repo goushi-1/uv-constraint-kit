@@ -327,86 +327,176 @@ class _TrialSnapshot:
 
 class _TriangleMapping:
     """Lazy pos->triangle view over a contiguous (N, 3, 2) float64 array."""
-    def __init__(self, target, array):
-        self._target = target
+    def __init__(self, owner, array):
+        self._owner = owner
         self._array = array
         self._index = None
 
     def __getitem__(self, pos):
         if self._index is None:
-            self._index = {p: i for i, (_fi, p, _root) in enumerate(self._target)}
+            rows = self._owner.target if isinstance(self._owner, AcceptanceProbe) else self._owner
+            self._index = {p: i for i, (_fi, p, _root) in enumerate(rows)}
         return tuple(map(tuple, self._array[self._index[pos]].tolist()))
 
 
 class AcceptanceProbe:
     """Per-operation safety check for changed faces and their relevant peers."""
     def __init__(self, core, topo, faces, check_other_islands=False, *, triangles=None,
-                 coordinates=None):
+                 coordinates=None, constrained_positions=None):
         self.core, self.faces = core, set(faces)
         self.check_other_islands = check_other_islands
-        layer = core.constraint_layer(topo.bm)
-        if layer is None:
-            self.positions = []
-        elif hasattr(core, 'constrained_loops'):
-            self.positions = core.constrained_loops(topo.bm, only_faces=self.faces)
+        if constrained_positions is not None:
+            self.positions = list(constrained_positions)
         else:
-            self.positions = [topo.loop_pos[loop] for fi in sorted(self.faces)
-                              for loop in topo.bm.faces[fi].loops if loop[layer] != core.C_NONE]
+            layer = core.constraint_layer(topo.bm)
+            if layer is None:
+                self.positions = []
+            elif hasattr(core, 'constrained_loops'):
+                self.positions = core.constrained_loops(topo.bm, only_faces=self.faces, _topo=topo)
+            else:
+                self.positions = [topo.loop_pos[loop] for fi in sorted(self.faces)
+                                  for loop in topo.bm.faces[fi].loops if loop[layer] != core.C_NONE]
         self.roots = topo.face_island
         target_roots = {self.roots[f] for f in self.faces}
-        self.target = []
-        self.static = []
-        self.reference = {}
-        tri_rows = (topo.triangle_rows()
-                    if triangles is None and hasattr(topo, 'triangle_rows') else None)
-        all_faces = (tri_rows is not None and hasattr(topo, 'bm')
-                     and len(self.faces) == len(topo.bm.faces))
-        if all_faces:
-            roots = self.roots
-            self.target = [(fi, pos, roots[fi]) for fi, pos in tri_rows]
-            self._target_idx = (topo._triangle_arrays()[1]
-                                if hasattr(topo, '_triangle_arrays')
-                                else np.asarray([pos for _, pos, _ in self.target], dtype=np.intp).reshape(-1, 3))
-        elif tri_rows is not None:
-            for fi, pos in tri_rows:
-                if fi not in self.faces and not (check_other_islands or self.roots[fi] in target_roots):
-                    continue
-                row = (fi, pos, self.roots[fi])
-                if fi in self.faces:
-                    self.target.append(row)
-                elif check_other_islands or self.roots[fi] in target_roots:
-                    self.static.append(row)
-            self._target_idx = np.asarray([pos for _, pos, _ in self.target], dtype=np.intp).reshape(-1, 3)
+        self._target_list = None
+        self._static_list = None
+        self._target_positions_list = None
+        self._init_target = None
+        self._init_static = None
+        self._mutated_layout = False
+        self._target_slots = None
+        self._target_slot_order = None
+        self._reference_dict = None
+        self._fast_overlap_layout = None
+        use_arrays = (triangles is None and hasattr(topo, '_triangle_arrays'))
+        if use_arrays:
+            tri_faces, tri_loops = topo._triangle_arrays()
+            nf_total = len(topo.bm.faces) if hasattr(topo, 'bm') else 0
+            all_faces = (nf_total > 0 and len(self.faces) == nf_total)
+            roots_arr = np.asarray(self.roots, dtype=np.int64)
+            if all_faces:
+                self._target_faces = tri_faces
+                self._target_idx = tri_loops
+                self._target_roots = roots_arr[tri_faces] if len(tri_faces) else np.empty(0, dtype=np.int64)
+                self._static_faces = np.empty(0, dtype=np.int64)
+                self._static_idx = np.empty((0, 3), dtype=np.intp)
+                self._static_roots = np.empty(0, dtype=np.int64)
+            else:
+                in_target = np.zeros(nf_total, dtype=np.bool_)
+                if self.faces:
+                    in_target[np.fromiter(self.faces, dtype=np.int64, count=len(self.faces))] = True
+                t_mask = in_target[tri_faces] if len(tri_faces) else np.empty(0, dtype=np.bool_)
+                self._target_faces = tri_faces[t_mask]
+                self._target_idx = tri_loops[t_mask]
+                self._target_roots = roots_arr[self._target_faces] if len(self._target_faces) else np.empty(0, dtype=np.int64)
+                if check_other_islands:
+                    s_mask = ~t_mask
+                else:
+                    in_roots = np.isin(roots_arr[tri_faces], list(target_roots)) if len(tri_faces) else np.empty(0, dtype=np.bool_)
+                    s_mask = (~t_mask) & in_roots
+                if np.any(s_mask):
+                    self._static_faces = tri_faces[s_mask]
+                    self._static_idx = tri_loops[s_mask]
+                    self._static_roots = roots_arr[self._static_faces]
+                else:
+                    self._static_faces = np.empty(0, dtype=np.int64)
+                    self._static_idx = np.empty((0, 3), dtype=np.intp)
+                    self._static_roots = np.empty(0, dtype=np.int64)
         else:
+            target_rows, static_rows = [], []
             for tri in topo.loop_triangles() if triangles is None else triangles:
                 fi = tri[0].face.index
                 if fi not in self.faces and not (check_other_islands or self.roots[fi] in target_roots):
                     continue
                 row = (fi, tuple(topo.loop_pos[l] for l in tri), self.roots[fi])
                 if fi in self.faces:
-                    self.target.append(row)
+                    target_rows.append(row)
                 elif check_other_islands or self.roots[fi] in target_roots:
-                    self.static.append(row)
-            self._target_idx = np.asarray([pos for _, pos, _ in self.target], dtype=np.intp).reshape(-1, 3)
-        self._reference_dict = None
-        if self.target:
-            slots, slot_order = np.unique(self._target_idx, return_inverse=True)
-            self._target_slots = slots.tolist()
-            self._target_slot_order = slot_order.reshape(-1, 3)
-            self.target_positions = list(self._target_slots)
-        else:
-            self._target_slots = []
-            self._target_slot_order = np.empty((0, 3), dtype=np.intp)
-            self.target_positions = []
-        self._ref_array = self._capture_triangles(topo, coordinates=coordinates)
-        self._init_target = list(self.target)
-        self._init_static = list(self.static)
+                    static_rows.append(row)
+            self._target_list = target_rows
+            self._static_list = static_rows
+            self._init_target = list(target_rows)
+            self._init_static = list(static_rows)
+            self._target_faces = np.asarray([r[0] for r in target_rows], dtype=np.int64)
+            self._target_idx = np.asarray([r[1] for r in target_rows], dtype=np.intp).reshape(-1, 3)
+            self._target_roots = np.asarray([r[2] for r in target_rows], dtype=np.int64)
+            self._static_faces = np.asarray([r[0] for r in static_rows], dtype=np.int64)
+            self._static_idx = np.asarray([r[1] for r in static_rows], dtype=np.intp).reshape(-1, 3)
+            self._static_roots = np.asarray([r[2] for r in static_rows], dtype=np.int64)
         self._init_loop_count = len(topo.loops)
+        self._ref_array = self._capture_triangles(topo, coordinates=coordinates)
+
+    @property
+    def target(self):
+        if self._target_list is None:
+            self._target_list = [
+                (fi, tuple(pos), root)
+                for fi, pos, root in zip(self._target_faces.tolist(),
+                                         self._target_idx.tolist(),
+                                         self._target_roots.tolist())
+            ]
+            self._init_target = list(self._target_list)
+        return self._target_list
+
+    @target.setter
+    def target(self, value):
+        self._target_list = value
+        self._mutated_layout = True
+
+    @property
+    def static(self):
+        if self._static_list is None:
+            if not len(self._static_idx):
+                self._static_list = []
+            else:
+                self._static_list = [
+                    (fi, tuple(pos), root)
+                    for fi, pos, root in zip(self._static_faces.tolist(),
+                                             self._static_idx.tolist(),
+                                             self._static_roots.tolist())
+                ]
+            self._init_static = list(self._static_list)
+        return self._static_list
+
+    @static.setter
+    def static(self, value):
+        self._static_list = value
+        self._mutated_layout = True
+
+    def _ensure_target_slots(self):
+        if self._target_slots is None:
+            if len(self._target_idx):
+                nl = self._init_loop_count
+                idx = self._target_idx
+                if len(idx) * 3 == nl and nl > 0 and idx[0, 0] == 0 and idx[-1, 2] == nl - 1:
+                    flat = idx.ravel()
+                    if np.array_equal(flat, np.arange(nl, dtype=flat.dtype)):
+                        self._target_slots = list(range(nl))
+                        self._target_slot_order = idx
+                        return
+                slots, slot_order = np.unique(idx, return_inverse=True)
+                self._target_slots = slots.tolist()
+                self._target_slot_order = slot_order.reshape(-1, 3)
+            else:
+                self._target_slots = []
+                self._target_slot_order = np.empty((0, 3), dtype=np.intp)
+
+    @property
+    def target_positions(self):
+        if self._target_positions_list is None:
+            self._ensure_target_slots()
+            self._target_positions_list = list(self._target_slots)
+        return self._target_positions_list
+
+    @target_positions.setter
+    def target_positions(self, value):
+        self._target_positions_list = value
+        self._mutated_layout = True
 
     @property
     def reference(self):
         if self._reference_dict is None:
-            if self._ref_array is not None and self.target:
+            if self._ref_array is not None and len(self._target_idx):
                 self._reference_dict = {
                     pos: tuple(map(tuple, row))
                     for (_, pos, _), row in zip(self.target, self._ref_array.tolist())
@@ -422,11 +512,11 @@ class AcceptanceProbe:
         self._ref_array = None
 
     def _triangle_view(self, array):
-        return _TriangleMapping(self.target, array)
+        return _TriangleMapping(self, array)
 
     def _capture_triangles(self, topo, *, coordinates=None):
         """Fresh contiguous (N, 3, 2) float64 triangle UV array."""
-        if not self.target:
+        if not len(self._target_idx):
             return np.empty((0, 3, 2), dtype=np.float64)
         if coordinates is not None:
             if isinstance(coordinates, dict):
@@ -436,10 +526,14 @@ class AcceptanceProbe:
                 )
             coords = np.asarray(coordinates, dtype=np.float64)
             return np.ascontiguousarray(coords[self._target_idx], dtype=np.float64)
-        slot_uvs = np.asarray(
-            self.core.mesh_reader.read_uv([topo.loops[p] for p in self._target_slots], topo.uvl),
-            dtype=np.float64,
-        )
+        self._ensure_target_slots()
+        if len(self._target_slots) == len(topo.loops) and self._target_slot_order is self._target_idx:
+            slot_uvs = np.asarray(self.core.mesh_reader.read_uv(topo.loops, topo.uvl), dtype=np.float64)
+        else:
+            slot_uvs = np.asarray(
+                self.core.mesh_reader.read_uv([topo.loops[p] for p in self._target_slots], topo.uvl),
+                dtype=np.float64,
+            )
         return np.ascontiguousarray(slot_uvs[self._target_slot_order], dtype=np.float64)
 
     def _trial_snapshot(self, coordinates, triangle_positions, loop_count, *, _layout=None):
@@ -538,11 +632,62 @@ class AcceptanceProbe:
                     scope='affected_triangles')
 
     def _overlap_buffers(self, topo, current, *, include_existing=False):
+        # Fast unmutated array path: skips materializing 50K Python target tuples.
+        has_ref_array = self._reference_dict is None and self._ref_array is not None
+        static_unmutated = (
+            self._static_list is None
+            or (len(self._static_list) == 0 and not len(self._static_idx))
+        )
+        if (not self._mutated_layout and self._target_list is None and static_unmutated
+                and type(self) is AcceptanceProbe and has_ref_array
+                and type(current) is np.ndarray and current.dtype == np.float64
+                and current.shape == (len(self._target_idx), 3, 2)
+                and len(topo.loops) == self._init_loop_count
+                and (len(self._target_idx) or len(self._static_idx))):
+            fl = self._fast_overlap_layout
+            if fl is None:
+                nt = len(self._target_idx)
+                ns = len(self._static_idx)
+                if ns:
+                    s_slots, s_order = np.unique(self._static_idx, return_inverse=True)
+                    fl = dict(
+                        faces=np.concatenate((self._target_faces, self._static_faces)),
+                        roots=np.concatenate((self._target_roots, self._static_roots)),
+                        changed=np.concatenate((np.ones(nt, dtype=np.uint8), np.zeros(ns, dtype=np.uint8))),
+                        static_slots=s_slots.tolist(),
+                        static_order=s_order.reshape(-1, 3),
+                        nt=nt, ns=ns,
+                    )
+                else:
+                    fl = dict(
+                        faces=np.ascontiguousarray(self._target_faces, dtype=np.int64),
+                        roots=np.ascontiguousarray(self._target_roots, dtype=np.int64),
+                        changed=np.ones(nt, dtype=np.uint8),
+                        static_slots=None, static_order=None, nt=nt, ns=0,
+                    )
+                self._fast_overlap_layout = fl
+            if fl['ns'] == 0:
+                val = np.ascontiguousarray(current, dtype=np.float64)
+                prev = val if include_existing else self._ref_array
+                return [fl['faces'], fl['roots'], fl['changed'], val, prev]
+            nt = fl['nt']
+            value = np.empty((nt + fl['ns'], 3, 2), dtype=np.float64)
+            if nt:
+                value[:nt] = current
+            live = np.asarray(self.core.mesh_reader.read_uv(
+                [topo.loops[p] for p in fl['static_slots']], topo.uvl), dtype=np.float64)
+            value[nt:] = live[fl['static_order']]
+            if include_existing:
+                previous = value
+            else:
+                previous = value.copy()
+                if nt:
+                    previous[:nt] = self._ref_array
+            return [fl['faces'], fl['roots'], fl['changed'], value, previous]
         # Cache integer row metadata only. Coordinates and reference values
         # are packed afresh, including live static faces on every check.
         is_array = (type(current) is np.ndarray and current.dtype == np.float64
                     and current.shape == (len(self.target), 3, 2))
-        has_ref_array = self._reference_dict is None and self._ref_array is not None
         if (type(self) is not AcceptanceProbe or (type(current) is not dict and not is_array)
                 or (not has_ref_array and type(self._reference_dict) is not dict)
                 or type(self.target) not in (list, tuple)
@@ -600,7 +745,6 @@ class AcceptanceProbe:
         return [layout['faces'], layout['roots'], layout['changed'], value, previous]
 
     def check_overlaps(self, topo, *, include_existing=False, coordinates=None):
-        target = self.target
         native_done, trial_native = False, None
         if type(coordinates) is _TrialSnapshot:
             if (coordinates._mapping is None and coordinates.bound(self) and include_existing is True
@@ -646,6 +790,7 @@ class AcceptanceProbe:
                     return {self_key: int(kind == 1), island_key: int(kind == 2),
                             'overlap_check_complete': False, 'scope': 'affected_triangles'}
 
+        target = self.target
         if type(current) is np.ndarray:
             current = {pos: tuple(map(tuple, row)) for (_, pos, _), row in zip(target, current.tolist())}
         records = []

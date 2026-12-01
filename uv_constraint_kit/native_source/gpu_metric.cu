@@ -1065,3 +1065,335 @@ extern "C" __global__ void uvck_gather_border_d(
         out[2*i+1] = x[2*v+1];
     }
 }
+
+// ---------------------------------------------------------------------------
+// Compact Fused Multi-Dot Gram L-BFGS (reduces ~52 launches/iter to 4-6)
+// Zero atomics, fixed block-stride tree reduction -> 100% deterministic.
+// ---------------------------------------------------------------------------
+
+static constexpr int GR_STRIDE = 9;
+static constexpr int GR_SY = 0;    // 0..80   (9x9)
+static constexpr int GR_YMY = 81;  // 81..161 (9x9)
+static constexpr int GR_WG = 162;  // 1
+static constexpr int GR_WS = 163;  // 163..170 (8)
+static constexpr int GR_WY = 171;  // 171..178 (8)
+
+extern "C" __global__ void uvck_gram_update_block_f32(
+    int count, int stride, int old_len, unsigned long long packed_old, int new_slot,
+    const float* s_pool, const float* y_pool, const float* inv_diag, double* gram_blocks) {
+    __shared__ double sdata[256];
+    const int tid = threadIdx.x;
+    const int gstride = gridDim.x * 256;
+    const int nch = 3 * old_len;
+    double acc[21];
+    for (int ch = 0; ch < nch; ++ch) acc[ch] = 0.0;
+    const float* s_new = s_pool + (size_t)new_slot * (size_t)stride;
+    const float* y_new = y_pool + (size_t)new_slot * (size_t)stride;
+    for (int i = blockIdx.x * 256 + tid; i < count; i += gstride) {
+        const double sn = (double)s_new[i];
+        const double yn = (double)y_new[i];
+        const double myn = yn * (double)inv_diag[i];
+        for (int idx = 0; idx < old_len; ++idx) {
+            const int sj = (int)((packed_old >> (4 * idx)) & 15ULL);
+            const double sv = (double)s_pool[(size_t)sj * (size_t)stride + i];
+            const double yv = (double)y_pool[(size_t)sj * (size_t)stride + i];
+            acc[3*idx]     += sn * yv;
+            acc[3*idx + 1] += sv * yn;
+            acc[3*idx + 2] += myn * yv;
+        }
+    }
+    for (int ch = 0; ch < nch; ++ch) {
+        sdata[tid] = acc[ch];
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) sdata[tid] += sdata[tid + s];
+            __syncthreads();
+        }
+        if (tid == 0) gram_blocks[ch * gridDim.x + blockIdx.x] = sdata[0];
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void uvck_gram_update_block_d(
+    int count, int stride, int old_len, unsigned long long packed_old, int new_slot,
+    const double* s_pool, const double* y_pool, const double* inv_diag, double* gram_blocks) {
+    __shared__ double sdata[256];
+    const int tid = threadIdx.x;
+    const int gstride = gridDim.x * 256;
+    const int nch = 3 * old_len;
+    double acc[21];
+    for (int ch = 0; ch < nch; ++ch) acc[ch] = 0.0;
+    const double* s_new = s_pool + (size_t)new_slot * (size_t)stride;
+    const double* y_new = y_pool + (size_t)new_slot * (size_t)stride;
+    for (int i = blockIdx.x * 256 + tid; i < count; i += gstride) {
+        const double sn = s_new[i];
+        const double yn = y_new[i];
+        const double myn = yn * inv_diag[i];
+        for (int idx = 0; idx < old_len; ++idx) {
+            const int sj = (int)((packed_old >> (4 * idx)) & 15ULL);
+            const double sv = s_pool[(size_t)sj * (size_t)stride + i];
+            const double yv = y_pool[(size_t)sj * (size_t)stride + i];
+            acc[3*idx]     += sn * yv;
+            acc[3*idx + 1] += sv * yn;
+            acc[3*idx + 2] += myn * yv;
+        }
+    }
+    for (int ch = 0; ch < nch; ++ch) {
+        sdata[tid] = acc[ch];
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) sdata[tid] += sdata[tid + s];
+            __syncthreads();
+        }
+        if (tid == 0) gram_blocks[ch * gridDim.x + blockIdx.x] = sdata[0];
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void uvck_gram_update_reduce(
+    int nblocks, int old_len, unsigned long long packed_old, int new_slot,
+    const double* gram_blocks, const double* scalars, double* gram_state) {
+    __shared__ double sdata[256];
+    const int tid = threadIdx.x;
+    const int nch = 3 * old_len;
+    for (int ch = 0; ch < nch; ++ch) {
+        double acc = 0.0;
+        const double* src = gram_blocks + ch * nblocks;
+        for (int i = tid; i < nblocks; i += 256) acc += src[i];
+        sdata[tid] = acc;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) sdata[tid] += sdata[tid + s];
+            __syncthreads();
+        }
+        if (tid == 0) {
+            const int idx = ch / 3;
+            const int kind = ch - 3 * idx;
+            const int sj = (int)((packed_old >> (4 * idx)) & 15ULL);
+            if (kind == 0) {
+                gram_state[GR_SY + new_slot * GR_STRIDE + sj] = sdata[0];
+            } else if (kind == 1) {
+                gram_state[GR_SY + sj * GR_STRIDE + new_slot] = sdata[0];
+            } else {
+                gram_state[GR_YMY + new_slot * GR_STRIDE + sj] = sdata[0];
+                gram_state[GR_YMY + sj * GR_STRIDE + new_slot] = sdata[0];
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        gram_state[GR_SY + new_slot * GR_STRIDE + new_slot] = scalars[SC_SY];
+        gram_state[GR_YMY + new_slot * GR_STRIDE + new_slot] = scalars[SC_YMY];
+    }
+}
+
+extern "C" __global__ void uvck_lbfgs_dots_block_f32(
+    int count, int stride, int hist_len, unsigned long long packed_slots,
+    const float* s_pool, const float* y_pool, const float* inv_diag,
+    const float* g, double* gram_blocks) {
+    __shared__ double sdata[256];
+    const int tid = threadIdx.x;
+    const int gstride = gridDim.x * 256;
+    const int nch = 2 * hist_len;
+    double acc[16];
+    for (int ch = 0; ch < nch; ++ch) acc[ch] = 0.0;
+    for (int i = blockIdx.x * 256 + tid; i < count; i += gstride) {
+        const double gi = (double)g[i];
+        const double mgi = (double)inv_diag[i] * gi;
+        for (int idx = 0; idx < hist_len; ++idx) {
+            const int sl = (int)((packed_slots >> (4 * idx)) & 15ULL);
+            acc[2*idx]     += (double)s_pool[(size_t)sl * (size_t)stride + i] * gi;
+            acc[2*idx + 1] += (double)y_pool[(size_t)sl * (size_t)stride + i] * mgi;
+        }
+    }
+    for (int ch = 0; ch < nch; ++ch) {
+        sdata[tid] = acc[ch];
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) sdata[tid] += sdata[tid + s];
+            __syncthreads();
+        }
+        if (tid == 0) gram_blocks[ch * gridDim.x + blockIdx.x] = sdata[0];
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void uvck_lbfgs_dots_block_d(
+    int count, int stride, int hist_len, unsigned long long packed_slots,
+    const double* s_pool, const double* y_pool, const double* inv_diag,
+    const double* g, double* gram_blocks) {
+    __shared__ double sdata[256];
+    const int tid = threadIdx.x;
+    const int gstride = gridDim.x * 256;
+    const int nch = 2 * hist_len;
+    double acc[16];
+    for (int ch = 0; ch < nch; ++ch) acc[ch] = 0.0;
+    for (int i = blockIdx.x * 256 + tid; i < count; i += gstride) {
+        const double gi = g[i];
+        const double mgi = inv_diag[i] * gi;
+        for (int idx = 0; idx < hist_len; ++idx) {
+            const int sl = (int)((packed_slots >> (4 * idx)) & 15ULL);
+            acc[2*idx]     += s_pool[(size_t)sl * (size_t)stride + i] * gi;
+            acc[2*idx + 1] += y_pool[(size_t)sl * (size_t)stride + i] * mgi;
+        }
+    }
+    for (int ch = 0; ch < nch; ++ch) {
+        sdata[tid] = acc[ch];
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) sdata[tid] += sdata[tid + s];
+            __syncthreads();
+        }
+        if (tid == 0) gram_blocks[ch * gridDim.x + blockIdx.x] = sdata[0];
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void uvck_lbfgs_weights(
+    int nblocks, int hist_len, unsigned long long packed_slots,
+    const double* gram_blocks, const double* scalars, double* gram_state) {
+    __shared__ double sdata[256];
+    __shared__ double sg[8];
+    __shared__ double ymg[8];
+    const int tid = threadIdx.x;
+    const int nch = 2 * hist_len;
+    for (int ch = 0; ch < nch; ++ch) {
+        double acc = 0.0;
+        const double* src = gram_blocks + ch * nblocks;
+        for (int i = tid; i < nblocks; i += 256) acc += src[i];
+        sdata[tid] = acc;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) sdata[tid] += sdata[tid + s];
+            __syncthreads();
+        }
+        if (tid == 0) {
+            const int idx = ch >> 1;
+            if ((ch & 1) == 0) sg[idx] = sdata[0];
+            else ymg[idx] = sdata[0];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        double cy[8], ds[8], alpha[8];
+        for (int k = 0; k < 8; ++k) { cy[k] = 0.0; ds[k] = 0.0; alpha[k] = 0.0; }
+        for (int idx = hist_len - 1; idx >= 0; --idx) {
+            const int si = (int)((packed_slots >> (4 * idx)) & 15ULL);
+            double sq = sg[idx];
+            for (int j = idx + 1; j < hist_len; ++j) {
+                const int sj = (int)((packed_slots >> (4 * j)) & 15ULL);
+                sq += cy[j] * gram_state[GR_SY + si * GR_STRIDE + sj];
+            }
+            alpha[idx] = scalars[SC_RHO_BASE + si] * sq;
+            cy[idx] = -alpha[idx];
+        }
+        const double gamma = scalars[SC_GAMMA];
+        const double dg = gamma;
+        double dy[8];
+        for (int idx = 0; idx < hist_len; ++idx) dy[idx] = gamma * cy[idx];
+        for (int idx = 0; idx < hist_len; ++idx) {
+            const int si = (int)((packed_slots >> (4 * idx)) & 15ULL);
+            double yr = dg * ymg[idx];
+            for (int j = 0; j < hist_len; ++j) {
+                const int sj = (int)((packed_slots >> (4 * j)) & 15ULL);
+                yr += dy[j] * gram_state[GR_YMY + si * GR_STRIDE + sj];
+            }
+            for (int j = 0; j < idx; ++j) {
+                const int sj = (int)((packed_slots >> (4 * j)) & 15ULL);
+                yr += ds[j] * gram_state[GR_SY + sj * GR_STRIDE + si];
+            }
+            ds[idx] = alpha[idx] - scalars[SC_RHO_BASE + si] * yr;
+        }
+        gram_state[GR_WG] = dg;
+        for (int idx = 0; idx < hist_len; ++idx) {
+            gram_state[GR_WS + idx] = ds[idx];
+            gram_state[GR_WY + idx] = dy[idx];
+        }
+    }
+}
+
+extern "C" __global__ void uvck_lbfgs_dir_slope_block_f32(
+    int count, int stride, int hist_len, unsigned long long packed_slots,
+    const float* s_pool, const float* y_pool, const float* inv_diag, const float* g,
+    const double* scalars, const double* gram_state, double init_scale, double max_disp,
+    float* dir, double* block_sums) {
+    __shared__ double sdata[256];
+    const int tid = threadIdx.x;
+    const int gstride = gridDim.x * 256;
+    double wg = init_scale;
+    double ws[8], wy[8];
+    if (hist_len == 0) {
+        const double mg = scalars[SC_MAX_G];
+        if (mg > 0.0 && max_disp > 0.0 && wg * mg > max_disp) wg = max_disp / mg;
+    } else {
+        wg = gram_state[GR_WG];
+        for (int idx = 0; idx < hist_len; ++idx) {
+            ws[idx] = gram_state[GR_WS + idx];
+            wy[idx] = gram_state[GR_WY + idx];
+        }
+    }
+    double slope_acc = 0.0;
+    for (int i = blockIdx.x * 256 + tid; i < count; i += gstride) {
+        const double gi = (double)g[i];
+        double sum_y = wg * gi;
+        double sum_s = 0.0;
+        for (int idx = 0; idx < hist_len; ++idx) {
+            const int sl = (int)((packed_slots >> (4 * idx)) & 15ULL);
+            sum_y += wy[idx] * (double)y_pool[(size_t)sl * (size_t)stride + i];
+            sum_s += ws[idx] * (double)s_pool[(size_t)sl * (size_t)stride + i];
+        }
+        const float d = (float)(-((double)inv_diag[i] * sum_y + sum_s));
+        dir[i] = d;
+        slope_acc += gi * (double)d;
+    }
+    sdata[tid] = slope_acc;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) block_sums[blockIdx.x] = sdata[0];
+}
+
+extern "C" __global__ void uvck_lbfgs_dir_slope_block_d(
+    int count, int stride, int hist_len, unsigned long long packed_slots,
+    const double* s_pool, const double* y_pool, const double* inv_diag, const double* g,
+    const double* scalars, const double* gram_state, double init_scale, double max_disp,
+    double* dir, double* block_sums) {
+    __shared__ double sdata[256];
+    const int tid = threadIdx.x;
+    const int gstride = gridDim.x * 256;
+    double wg = init_scale;
+    double ws[8], wy[8];
+    if (hist_len == 0) {
+        const double mg = scalars[SC_MAX_G];
+        if (mg > 0.0 && max_disp > 0.0 && wg * mg > max_disp) wg = max_disp / mg;
+    } else {
+        wg = gram_state[GR_WG];
+        for (int idx = 0; idx < hist_len; ++idx) {
+            ws[idx] = gram_state[GR_WS + idx];
+            wy[idx] = gram_state[GR_WY + idx];
+        }
+    }
+    double slope_acc = 0.0;
+    for (int i = blockIdx.x * 256 + tid; i < count; i += gstride) {
+        const double gi = g[i];
+        double sum_y = wg * gi;
+        double sum_s = 0.0;
+        for (int idx = 0; idx < hist_len; ++idx) {
+            const int sl = (int)((packed_slots >> (4 * idx)) & 15ULL);
+            sum_y += wy[idx] * y_pool[(size_t)sl * (size_t)stride + i];
+            sum_s += ws[idx] * s_pool[(size_t)sl * (size_t)stride + i];
+        }
+        const double d = -(inv_diag[i] * sum_y + sum_s);
+        dir[i] = d;
+        slope_acc += gi * d;
+    }
+    sdata[tid] = slope_acc;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) block_sums[blockIdx.x] = sdata[0];
+}

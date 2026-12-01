@@ -33,8 +33,9 @@ static constexpr int SC_BETA = 10;
 static constexpr int SC_RESET_FLAG = 11;
 static constexpr int SC_ALPHA_BASE = 16;
 static constexpr int SC_RHO_BASE = 24;
-static constexpr int SC_COUNT = 32;
+static constexpr int SC_COUNT = 40;
 static constexpr int GPU_HIST_LIMIT = 8;
+static constexpr int GPU_HIST_SLOTS = GPU_HIST_LIMIT + 1;
 static constexpr int GPU_MAX_REDUCE_BLOCKS = 256;
 
 static std::uint64_t fnv64_bytes(const void* data, std::size_t nbytes) noexcept {
@@ -74,18 +75,21 @@ struct CachedGpuBuffers {
     // Resident FP64 solver vectors
     CUdeviceptr x_d = 0, cand_d = 0, g_d = 0, next_g_d = 0, dir_d = 0;
     CUdeviceptr inv_diag_d = 0, held_d = 0;
-    CUdeviceptr s_hist_d[GPU_HIST_LIMIT]{}, y_hist_d[GPU_HIST_LIMIT]{};
+    CUdeviceptr s_pool_d = 0, y_pool_d = 0;
+    CUdeviceptr s_hist_d[GPU_HIST_SLOTS]{}, y_hist_d[GPU_HIST_SLOTS]{};
 
     // Resident FP32 solver vectors
     CUdeviceptr j_f = 0, gu_f = 0;
     CUdeviceptr x_f = 0, cand_f = 0, g_f = 0, next_g_f = 0, dir_f = 0;
     CUdeviceptr inv_diag_f = 0, held_f = 0;
-    CUdeviceptr s_hist_f[GPU_HIST_LIMIT]{}, y_hist_f[GPU_HIST_LIMIT]{};
+    CUdeviceptr s_pool_f = 0, y_pool_f = 0;
+    CUdeviceptr s_hist_f[GPU_HIST_SLOTS]{}, y_hist_f[GPU_HIST_SLOTS]{};
 
     // Fixed vertices & reductions
     CUdeviceptr fixed_u8 = 0;
     CUdeviceptr block_buf0 = 0, block_buf1 = 0, block_buf2 = 0, block_inv = 0;
     CUdeviceptr scalars = 0;
+    CUdeviceptr gram_blocks = 0, gram_state = 0;
 
     // Dynamic constraint / penalty / border buffers
     CUdeviceptr set_offsets = 0, set_members = 0, set_axis = 0, set_anchored = 0, set_anchor = 0;
@@ -136,6 +140,10 @@ struct CudaRuntime {
     CUfunction negate_dot_block_d = nullptr, cand_step_d = nullptr, cand_trial0_d = nullptr;
     CUfunction max_abs_block_d = nullptr, sy_ymy_block_d = nullptr;
     CUfunction max_flip_step_block_d = nullptr, gather_border_d = nullptr;
+    // Compact Fused Gram L-BFGS kernels
+    CUfunction gram_update_block_f32 = nullptr, gram_update_block_d = nullptr, gram_update_reduce = nullptr;
+    CUfunction lbfgs_dots_block_f32 = nullptr, lbfgs_dots_block_d = nullptr, lbfgs_weights = nullptr;
+    CUfunction lbfgs_dir_slope_block_f32 = nullptr, lbfgs_dir_slope_block_d = nullptr;
 
 #define CUDA_FN(member, fn) decltype(&::fn) member = nullptr
     CUDA_FN(init, cuInit); CUDA_FN(device_get, cuDeviceGet);
@@ -187,16 +195,17 @@ struct CudaRuntime {
             &cache.j_f, &cache.gu_f, &cache.x_f, &cache.cand_f, &cache.g_f, &cache.next_g_f,
             &cache.dir_f, &cache.inv_diag_f, &cache.held_f,
             &cache.fixed_u8, &cache.block_buf0, &cache.block_buf1, &cache.block_buf2,
-            &cache.block_inv, &cache.scalars,
+            &cache.block_inv, &cache.scalars, &cache.gram_blocks, &cache.gram_state,
+            &cache.s_pool_d, &cache.y_pool_d, &cache.s_pool_f, &cache.y_pool_f,
             &cache.set_offsets, &cache.set_members, &cache.set_axis, &cache.set_anchored, &cache.set_anchor,
             &cache.pen_edges, &cache.pen_axis, &cache.pen_w_d, &cache.pen_w_f,
             &cache.pv_ids, &cache.pv_offsets, &cache.pv_edges,
             &cache.border_verts, &cache.border_out
         };
         for(auto* p : ptrs) free_ptr(*p);
-        for(int k = 0; k < GPU_HIST_LIMIT; ++k) {
-            free_ptr(cache.s_hist_d[k]); free_ptr(cache.y_hist_d[k]);
-            free_ptr(cache.s_hist_f[k]); free_ptr(cache.y_hist_f[k]);
+        for(int k = 0; k < GPU_HIST_SLOTS; ++k) {
+            cache.s_hist_d[k] = 0; cache.y_hist_d[k] = 0;
+            cache.s_hist_f[k] = 0; cache.y_hist_f[k] = 0;
         }
         if(cache.staging_in) { host_free(cache.staging_in); cache.staging_in = nullptr; }
         if(cache.staging_out) { host_free(cache.staging_out); cache.staging_out = nullptr; }
@@ -299,6 +308,14 @@ struct CudaRuntime {
             KERN(sy_ymy_block_d, "uvck_sy_ymy_block_d");
             KERN(max_flip_step_block_d, "uvck_max_flip_step_block_d");
             KERN(gather_border_d, "uvck_gather_border_d");
+            KERN(gram_update_block_f32, "uvck_gram_update_block_f32");
+            KERN(gram_update_block_d, "uvck_gram_update_block_d");
+            KERN(gram_update_reduce, "uvck_gram_update_reduce");
+            KERN(lbfgs_dots_block_f32, "uvck_lbfgs_dots_block_f32");
+            KERN(lbfgs_dots_block_d, "uvck_lbfgs_dots_block_d");
+            KERN(lbfgs_weights, "uvck_lbfgs_weights");
+            KERN(lbfgs_dir_slope_block_f32, "uvck_lbfgs_dir_slope_block_f32");
+            KERN(lbfgs_dir_slope_block_d, "uvck_lbfgs_dir_slope_block_d");
 #undef KERN
             CUcontext previous = nullptr; check(pop(&previous), "cuCtxPopCurrent"); pushed = false;
             ++gpu_counts[6];
@@ -365,7 +382,7 @@ struct GpuSession {
                 driver.check(driver.memory_info(&free_bytes, &total_bytes), "cuMemGetInfo");
                 const std::size_t device_bytes =
                     std::size_t(nt) * (19*sizeof(double) + 16*sizeof(float) + 6*sizeof(int))
-                    + std::size_t(n) * (50*sizeof(double) + 48*sizeof(float) + 16);
+                    + std::size_t(n) * (54*sizeof(double) + 52*sizeof(float) + 16);
                 if(device_bytes > free_bytes - free_bytes / 4)
                     throw std::runtime_error("Insufficient GPU memory headroom");
                 MEMORYSTATUSEX host_memory{}; host_memory.dwLength = sizeof(host_memory);
@@ -398,9 +415,11 @@ struct GpuSession {
                 driver.check(driver.allocate(&c.dir_d, 2*n*sizeof(double)), "allocate dir_d");
                 driver.check(driver.allocate(&c.inv_diag_d, 2*n*sizeof(double)), "allocate inv_diag_d");
                 driver.check(driver.allocate(&c.held_d, 2*n*sizeof(double)), "allocate held_d");
-                for(int k = 0; k < GPU_HIST_LIMIT; ++k) {
-                    driver.check(driver.allocate(&c.s_hist_d[k], 2*n*sizeof(double)), "allocate s_hist_d");
-                    driver.check(driver.allocate(&c.y_hist_d[k], 2*n*sizeof(double)), "allocate y_hist_d");
+                driver.check(driver.allocate(&c.s_pool_d, std::size_t(GPU_HIST_SLOTS)*2*n*sizeof(double)), "allocate s_pool_d");
+                driver.check(driver.allocate(&c.y_pool_d, std::size_t(GPU_HIST_SLOTS)*2*n*sizeof(double)), "allocate y_pool_d");
+                for(int k = 0; k < GPU_HIST_SLOTS; ++k) {
+                    c.s_hist_d[k] = c.s_pool_d + std::size_t(k)*2*n*sizeof(double);
+                    c.y_hist_d[k] = c.y_pool_d + std::size_t(k)*2*n*sizeof(double);
                 }
 
                 // Resident FP32 solver vectors
@@ -413,9 +432,11 @@ struct GpuSession {
                 driver.check(driver.allocate(&c.dir_f, 2*n*sizeof(float)), "allocate dir_f");
                 driver.check(driver.allocate(&c.inv_diag_f, 2*n*sizeof(float)), "allocate inv_diag_f");
                 driver.check(driver.allocate(&c.held_f, 2*n*sizeof(float)), "allocate held_f");
-                for(int k = 0; k < GPU_HIST_LIMIT; ++k) {
-                    driver.check(driver.allocate(&c.s_hist_f[k], 2*n*sizeof(float)), "allocate s_hist_f");
-                    driver.check(driver.allocate(&c.y_hist_f[k], 2*n*sizeof(float)), "allocate y_hist_f");
+                driver.check(driver.allocate(&c.s_pool_f, std::size_t(GPU_HIST_SLOTS)*2*n*sizeof(float)), "allocate s_pool_f");
+                driver.check(driver.allocate(&c.y_pool_f, std::size_t(GPU_HIST_SLOTS)*2*n*sizeof(float)), "allocate y_pool_f");
+                for(int k = 0; k < GPU_HIST_SLOTS; ++k) {
+                    c.s_hist_f[k] = c.s_pool_f + std::size_t(k)*2*n*sizeof(float);
+                    c.y_hist_f[k] = c.y_pool_f + std::size_t(k)*2*n*sizeof(float);
                 }
 
                 driver.check(driver.allocate(&c.fixed_u8, std::size_t(n)), "allocate fixed_u8");
@@ -424,6 +445,8 @@ struct GpuSession {
                 driver.check(driver.allocate(&c.block_buf2, GPU_MAX_REDUCE_BLOCKS*sizeof(double)), "allocate b2");
                 driver.check(driver.allocate(&c.block_inv, GPU_MAX_REDUCE_BLOCKS*sizeof(int)), "allocate binv");
                 driver.check(driver.allocate(&c.scalars, SC_COUNT*sizeof(double)), "allocate scalars");
+                driver.check(driver.allocate(&c.gram_blocks, 24*GPU_MAX_REDUCE_BLOCKS*sizeof(double)), "allocate gram_blocks");
+                driver.check(driver.allocate(&c.gram_state, 256*sizeof(double)), "allocate gram_state");
 
                 driver.check(driver.host_allocate(&c.staging_in, (11*nt+2*n+1)*sizeof(double), 0), "alloc staging_in");
                 driver.check(driver.host_allocate(&c.staging_out, std::max(4*nt, 2*n)*sizeof(double), 0), "alloc staging_out");

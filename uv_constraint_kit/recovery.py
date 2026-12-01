@@ -66,16 +66,18 @@ def _crosses(topo, faces, triangles=None, *, coordinates=None, _positions=None):
                      if tri[0].face.index in faces]
     else:
         positions = _positions
-    if not positions:
+    if not len(positions):
         return positions, np.empty(0, dtype=np.float64)
+    pos_idx = (positions if isinstance(positions, np.ndarray) and positions.dtype == np.intp
+               else np.asarray(positions, dtype=np.intp))
     if coordinates is None:
         from . import mesh_reader
         all_uv = np.asarray(mesh_reader.read_uv(topo.loops, topo.uvl), dtype=np.float64)
-        uv = all_uv[np.asarray(positions, dtype=np.intp)]
+        uv = all_uv[pos_idx]
     elif isinstance(coordinates, np.ndarray):
-        uv = coordinates[np.asarray(positions, dtype=np.intp)]
+        uv = coordinates[pos_idx]
     else:
-        uv = np.asarray(coordinates, dtype=np.float64)[np.asarray(positions, dtype=np.intp)]
+        uv = np.asarray(coordinates, dtype=np.float64)[pos_idx]
     edges = uv[:, 1:]-uv[:, :1]
     return positions, edges[:, 0, 0]*edges[:, 1, 1]-edges[:, 0, 1]*edges[:, 1, 0]
 
@@ -90,19 +92,49 @@ def plan(core, topo, faces, settings, *, _coordinates=None, _initial_probe=None)
     if settings.get('mix', 1.) != 1.:
         return result
     islands = core.face_islands(topo, faces)
-    roots = {fi: root for root, island in islands.items() for fi in island}
-    use_rows = hasattr(topo, 'triangle_rows')
+    use_arrays = hasattr(topo, '_triangle_arrays')
+    use_rows = use_arrays or hasattr(topo, 'triangle_rows')
     triangles = {root: [] for root in islands}
-    if use_rows:
+    if use_arrays:
+        tri_faces, tri_loops = topo._triangle_arrays()
+        nf_total = len(topo.bm.faces)
+        if len(islands) == 1:
+            root = next(iter(islands))
+            isl = islands[root]
+            if len(isl) == nf_total:
+                triangles[root] = tri_loops
+            else:
+                triangles[root] = tri_loops[np.isin(tri_faces, sorted(isl))]
+        else:
+            face_to_root = np.full(nf_total, -1, dtype=np.int64)
+            for root, isl in islands.items():
+                face_to_root[np.fromiter(isl, dtype=np.int64, count=len(isl))] = root
+            tri_roots = face_to_root[tri_faces]
+            for root in islands:
+                triangles[root] = tri_loops[tri_roots == root]
+    elif use_rows:
+        roots = {fi: root for root, island in islands.items() for fi in island}
         for fi, pos in topo.triangle_rows():
             root = roots.get(fi)
             if root is not None:
                 triangles[root].append(pos)
     else:
+        roots = {fi: root for root, island in islands.items() for fi in island}
         for tri in topo.loop_triangles():
             root = roots.get(tri[0].face.index)
             if root is not None:
                 triangles[root].append(tri)
+    shared_all_clean = False
+    if (_coordinates is not None and isinstance(_initial_probe, tuple)
+            and len(_initial_probe) == 2 and _initial_probe[1] is _coordinates):
+        shared = _initial_probe[0]
+        if (shared is not None and shared.core is core
+                and shared.roots is topo.face_island and shared.faces == set(faces)
+                and not shared.check_other_islands and not shared.static
+                and all(len(isl) == len(topo.island_faces[r]) for r, isl in islands.items())):
+            ov_all = shared.check_overlaps(topo, include_existing=True, coordinates=shared._ref_array)
+            if ov_all['overlap_check_complete'] and not ov_all['self_overlaps']:
+                shared_all_clean = True
     for root, island in islands.items():
         island = set(island)
         if use_rows:
@@ -116,6 +148,9 @@ def plan(core, topo, faces, settings, *, _coordinates=None, _initial_probe=None)
         degenerate = np.any(np.abs(cross) <= 2e-14)
         if not mixed and not degenerate:
             if len(island) == 1:
+                continue
+            if shared_all_clean:
+                result['clean_faces'].extend(sorted(island))
                 continue
             probe = None
             if (_coordinates is not None and isinstance(_initial_probe, tuple)
@@ -183,21 +218,26 @@ def plan(core, topo, faces, settings, *, _coordinates=None, _initial_probe=None)
         if not consistent or area <= 1e-14:
             result['skipped'].append(dict(faces=sorted(island), reason='ambiguous_winding'))
             continue
+        pos_out = (list(map(tuple, positions.tolist()))
+                   if isinstance(positions, np.ndarray) else positions)
         result['charts'].append(dict(faces=sorted(island), sign=1 if cross.sum() > 0 else -1,
                                      area=core.island_area(topo, island), boundary_area=area,
-                                     positions=positions, has_folds=bool(mixed or degenerate)))
+                                     positions=pos_out, has_folds=bool(mixed or degenerate)))
     if result['charts']:
         shared = core.stacked_uv_groups(topo, set(range(len(topo.bm.faces))),
                                        coordinates=topo.initial_uv)
-        protected = set(shared) | set(shared.values())
-        charts = []
-        for chart in result['charts']:
-            members = {topo.loop_to_vgroup[p] for tri in chart['positions'] for p in tri}
-            if members & protected:
-                result['skipped'].append(dict(faces=chart['faces'], reason='intentional_stack'))
-            else:
-                charts.append(chart)
-        result['charts'] = charts
+        if shared:
+            protected = set(shared) | set(shared.values())
+            g_arr = topo._vgroup_array() if hasattr(topo, '_vgroup_array') else np.asarray(topo.loop_to_vgroup, dtype=np.int64)
+            charts = []
+            for chart in result['charts']:
+                pos_arr = np.asarray(chart['positions'], dtype=np.intp)
+                members = set(g_arr[pos_arr].ravel().tolist()) if len(pos_arr) else set()
+                if members & protected:
+                    result['skipped'].append(dict(faces=chart['faces'], reason='intentional_stack'))
+                else:
+                    charts.append(chart)
+            result['charts'] = charts
     return result
 
 
@@ -213,7 +253,7 @@ def _chart_state(core, topo, chart, fixed_positions):
         held = {g: tuple(topo.vgroup_uv(g)) for g in (fixed_groups & island_groups)}
     else:
         held = {}
-    positions = core.constrained_loops(topo.bm, only_faces=island)
+    positions = core.constrained_loops(topo.bm, only_faces=island, _topo=topo)
     runs = core.constraint_runs(topo.bm, topo, positions)
     boundary_groups = {g for p in core.selection_border_loops(topo, island)
                        for g in topo.loop_edge_vgroups(p)}
@@ -246,12 +286,16 @@ def seed(core, context, obj, plan, saved, pins, fixed_positions, settings, *, _p
         bm = bmesh.from_edit_mesh(obj.data)
         return core.UVTopology(bm, core.uv_layer(bm))
 
-    def land(value, positions=None):
-        bm = bmesh.from_edit_mesh(obj.data)
-        core.prepare_bm(bm)
-        uvl = core.uv_layer(bm)
-        loops = core.loops_in_order(bm)
+    def land(value, positions=None, *, _topo=None):
         arr = np.asarray(value, dtype=np.float64)
+        if _topo is not None and getattr(_topo.bm, 'is_valid', False):
+            uvl = _topo.uvl
+            loops = _topo.loops
+        else:
+            bm = bmesh.from_edit_mesh(obj.data)
+            core.prepare_bm(bm)
+            uvl = core.uv_layer(bm)
+            loops = core.loops_in_order(bm)
         if positions is None or len(positions) == len(loops):
             core.mesh_reader.write_uv(loops, uvl, arr)
         elif len(positions):
@@ -304,10 +348,15 @@ def seed(core, context, obj, plan, saved, pins, fixed_positions, settings, *, _p
             # feasible embedding. On dense charts (>= 4096 faces), try the fast
             # direct CONFORMAL + local contact repair ahead of slow iterative
             # MINIMUM_STRETCH; smaller charts keep MINIMUM_STRETCH first.
+            can_tutte = (not held and len(island) >= 2048)
             if chart.get('has_folds', True):
-                methods = ('LOCAL', 'METRIC', 'CONFORMAL', 'MINIMUM_STRETCH', 'ANGLE_BASED')
+                methods = (('LOCAL', 'TUTTE', 'METRIC', 'CONFORMAL', 'MINIMUM_STRETCH', 'ANGLE_BASED')
+                           if can_tutte else
+                           ('LOCAL', 'METRIC', 'CONFORMAL', 'MINIMUM_STRETCH', 'ANGLE_BASED'))
             elif len(island) >= 4096:
-                methods = ('CONFORMAL', 'MINIMUM_STRETCH', 'LOCAL', 'METRIC', 'ANGLE_BASED')
+                methods = (('TUTTE', 'CONFORMAL', 'MINIMUM_STRETCH', 'LOCAL', 'METRIC', 'ANGLE_BASED')
+                           if can_tutte else
+                           ('CONFORMAL', 'MINIMUM_STRETCH', 'LOCAL', 'METRIC', 'ANGLE_BASED'))
             else:
                 methods = ('MINIMUM_STRETCH', 'LOCAL', 'METRIC', 'CONFORMAL', 'ANGLE_BASED')
             local_folds_ok = False
@@ -321,12 +370,12 @@ def seed(core, context, obj, plan, saved, pins, fixed_positions, settings, *, _p
                     land(best, target if sparse_dirty else None)
                     dirty = False
                     if numeric_topology is not None:
-                        numeric_topology.refresh_uv()
+                        numeric_topology.refresh_uv(_coordinates=best)
                 try:
-                    if method in ('LOCAL', 'METRIC') and numeric_topology is None:
+                    if method in ('LOCAL', 'TUTTE', 'METRIC') and numeric_topology is None:
                         numeric_topology = topology()
                         last_topo = numeric_topology
-                    if method in ('LOCAL', 'METRIC') and chart_tri_idx is None:
+                    if method in ('LOCAL', 'TUTTE', 'METRIC') and chart_tri_idx is None:
                         chart_tri_idx = np.asarray(
                             [pos for fi, pos in numeric_topology.triangle_rows() if fi in island],
                             dtype=np.intp,
@@ -337,6 +386,12 @@ def seed(core, context, obj, plan, saved, pins, fixed_positions, settings, *, _p
                         diag = {}
                         raw = untangle.feasible_seed(topo, chart, held, native_engine, _diag=diag)
                         local_folds_ok = bool(diag.get('folds_ok', False))
+                        topo = None
+                        status = {'FINISHED'} if raw is not None else {'CANCELLED'}
+                    elif method == 'TUTTE':
+                        from . import untangle, native_engine
+                        topo = numeric_topology
+                        raw = untangle.tutte_seed(core, topo, chart, native_engine)
                         topo = None
                         status = {'FINISHED'} if raw is not None else {'CANCELLED'}
                     elif method == 'METRIC':
@@ -429,16 +484,63 @@ def seed(core, context, obj, plan, saved, pins, fixed_positions, settings, *, _p
                         if np.any(raw_cross*chart['sign'] <= 0):
                             failure = 'seed_validation'
                             continue
+                    if method in ('LOCAL', 'TUTTE') and not held:
+                        # Pure in-memory pose + validation before a single BMesh write!
+                        topo = numeric_topology
+                        pose_area = (core.mesh_area3d(topo, island) if settings.get('keep_metric', False)
+                                     else target_area)
+                        value = np.array(raw, dtype=np.float64, copy=True)
+                        core.restore_pose(topo, island, best,
+                                          allow_rotation=(method != 'LOCAL'),
+                                          target_area=pose_area, _loop_uv=value)
+                        with np.errstate(over='ignore', invalid='ignore'):
+                            value = value.astype(np.float32).astype(np.float64)
+                        if outside:
+                            value[outside] = best[outside]
+                        probe = safety.AcceptanceProbe(core, topo, island, coordinates=value)
+                        triangles = probe._ref_array
+                        edges = triangles[:, 1:] - triangles[:, :1]
+                        cross = edges[:, 0, 0]*edges[:, 1, 1] - edges[:, 0, 1]*edges[:, 1, 0]
+                        if (np.any(cross*chart['sign'] <= 2e-14) or
+                                not np.array_equal(value[outside], best[outside]) or
+                                not np.array_equal(value[list(fixed_positions)], np.asarray(saved)[list(fixed_positions)])):
+                            failure = 'seed_validation'
+                            continue
+                        health = probe.measure(topo, coordinates=probe._triangle_view(triangles),
+                                               loop_coordinates=value, _triangles=triangles)
+                        if not health['finite'] or health['zero_edges']:
+                            failure = 'seed_validation'
+                            continue
+                        overlap = probe.check_overlaps(topo, include_existing=True,
+                                                       coordinates=triangles)
+                        if overlap['self_overlaps']:
+                            failure = 'seed_validation'
+                            continue
+                        dirty = True
+                        sparse_dirty = True
+                        land(value, target, _topo=topo)
+                        topo.refresh_uv(_coordinates=value)
+                        last_topo = topo
+                        if topo.loop_to_vgroup != connectivity or topo.face_island != islands:
+                            failure = 'uv_connectivity_changed'
+                            continue
+                        best = value.copy()
+                        dirty = False
+                        report['repaired'].append(dict(faces=chart['faces'], sign=chart['sign'],
+                            area=target_area, area_policy='fixed_outline' if boundary_locked else 'preserve_area',
+                            method=method))
+                        accepted = True
+                        break
                     dirty = True
                     sparse_dirty = True
                     if method == 'METRIC':
                         topo = numeric_topology
-                        topo.refresh_uv()
+                        topo.refresh_uv(_coordinates=raw)
                         last_topo = topo
-                    elif method == 'LOCAL':
+                    elif method in ('LOCAL', 'TUTTE'):
                         land(raw, target)
                         topo = numeric_topology
-                        topo.refresh_uv()
+                        topo.refresh_uv(_coordinates=raw)
                         last_topo = topo
                     else:
                         if chart['sign'] < 0 or native_fixed:
@@ -462,7 +564,7 @@ def seed(core, context, obj, plan, saved, pins, fixed_positions, settings, *, _p
                             if len(changed):
                                 core.mesh_reader.write_uv_indexed(topo.loops, topo.uvl, changed, repaired[changed])
                                 bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
-                            topo.refresh_uv()
+                            topo.refresh_uv(_coordinates=repaired)
                             if topo.loop_to_vgroup != connectivity or topo.face_island != islands:
                                 failure = 'uv_connectivity_changed'
                                 continue
@@ -498,6 +600,7 @@ def seed(core, context, obj, plan, saved, pins, fixed_positions, settings, *, _p
                         failure = 'seed_validation'
                         continue
                     best = value.copy()
+                    topo.initial_uv = best
                     dirty = False
                     report['repaired'].append(dict(faces=chart['faces'], sign=chart['sign'],
                         area=target_area, area_policy='fixed_outline' if boundary_locked else 'preserve_area',

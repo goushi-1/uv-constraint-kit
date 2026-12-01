@@ -104,6 +104,9 @@ def _load():
                 lib.uvck_filter_acyclic.argtypes = [ct.c_int64, ct.c_int64, ct.c_void_p, ct.c_void_p,
                                                     ct.c_int64, ct.c_void_p, ct.c_void_p, ct.c_void_p]
                 lib.uvck_filter_acyclic.restype = ct.c_int
+            if hasattr(lib, 'uvck_tutte_seed'):
+                lib.uvck_tutte_seed.argtypes = [ct.c_int64, ct.c_int64, ct.c_void_p, ct.c_void_p, ct.c_void_p]
+                lib.uvck_tutte_seed.restype = ct.c_int
             _library = lib
         except (OSError, AttributeError, ValueError, KeyError, TypeError) as exc:
             _error = str(exc)
@@ -381,7 +384,7 @@ def deform(edges, weights, degree, fixed, displacement):
     return buffers[-1]
 
 
-def uv_groups(vertices, coordinates, epsilon):
+def uv_groups(vertices, coordinates, epsilon, *, as_array=False):
     lib = _load()
     if lib is None:
         return _fallback('disabled' if not _enabled else _error or 'unavailable')
@@ -394,7 +397,7 @@ def uv_groups(vertices, coordinates, epsilon):
     if status:
         return _fallback('uv_groups_status_' + str(status))
     _calls['uv_groups'] += 1
-    return output.tolist()
+    return output if as_array else output.tolist()
 
 
 def islands(nfaces, offsets, members, faces, following, coordinates, epsilon):
@@ -634,6 +637,25 @@ def filter_acyclic(n_nodes, order_u, order_v, cand_a, cand_b):
                 ov.ctypes.data if len(ov) else 0, len(ca),
                 ca.ctypes.data if len(ca) else 0, cb.ctypes.data if len(cb) else 0,
                 out.ctypes.data if len(out) else 0)
+    if status != 0:
+        return None
+    return out
+
+
+def tutte_seed(nv, triangles, xyz):
+    """Fast native virtual-hole-cap Tutte harmonic embedding (returns (nv, 2) float64 or None)."""
+    lib = _load()
+    if lib is None:
+        return None
+    fn = getattr(lib, 'uvck_tutte_seed', None)
+    if fn is None:
+        return None
+    tri = _array(triangles, np.int64).reshape(-1, 3)
+    pts = _array(xyz, np.float64).reshape(-1, 3)
+    if len(pts) != int(nv) or not len(tri):
+        return None
+    out = np.empty((int(nv), 2), dtype=np.float64)
+    status = fn(int(nv), len(tri), tri.ctypes.data, pts.ctypes.data, out.ctypes.data)
     if status != 0:
         return None
     return out

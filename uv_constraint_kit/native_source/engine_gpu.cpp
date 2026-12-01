@@ -695,32 +695,45 @@ static int uvck_solve_impl(const Input* input,double* output,Output* stats) noex
                         if(p.prevent_overlap == 1) { problem.witness_i = i; problem.witness_j = j; problem.border_rejected = true; }
                         return false;
                     };
-                    problem.border_bounds.clear();
                     bool sweep = p.nb >= 64;
                     const bool margin_guard = (p.prevent_overlap == 1 && base_bx != nullptr && p.overlap_space <= 0.0);
                     double max_abs_c = 0.0;
                     if(sweep) {
-                        problem.border_bounds.reserve(p.nb);
-                        for(I i = 0; i < p.nb; ++i) {
-                            I a = local_be[2*i], b = local_be[2*i+1];
+                        if(problem.border_bounds.size() != static_cast<std::size_t>(p.nb)) {
+                            problem.border_bounds.resize(static_cast<std::size_t>(p.nb));
+                            for(I i = 0; i < p.nb; ++i) problem.border_bounds[i].index = i;
+                        }
+                        for(std::size_t k = 0; k < problem.border_bounds.size(); ++k) {
+                            auto& bb = problem.border_bounds[k];
+                            const I i = bb.index;
+                            const I a = local_be[2*i], b = local_be[2*i+1];
                             if(!std::isfinite(bx[2*a]) || !std::isfinite(bx[2*a+1]) ||
                                !std::isfinite(bx[2*b]) || !std::isfinite(bx[2*b+1])) { sweep = false; break; }
                             if(margin_guard) {
                                 max_abs_c = std::max({max_abs_c, std::abs(bx[2*a]), std::abs(bx[2*a+1]),
                                                       std::abs(bx[2*b]), std::abs(bx[2*b+1])});
                             }
-                            problem.border_bounds.push_back({std::min(bx[2*a],bx[2*b]), std::max(bx[2*a],bx[2*b]),
-                                                             std::min(bx[2*a+1],bx[2*b+1]), std::max(bx[2*a+1],bx[2*b+1]), i});
+                            bb.low = std::min(bx[2*a], bx[2*b]);
+                            bb.high = std::max(bx[2*a], bx[2*b]);
+                            bb.ylow = std::min(bx[2*a+1], bx[2*b+1]);
+                            bb.yhigh = std::max(bx[2*a+1], bx[2*b+1]);
                         }
                     }
                     if(!sweep) {
                         for(I i = 0; i < p.nb; ++i) for(I j = i+1; j < p.nb; ++j) if(!pair_ok(i, j)) return false;
                         return true;
                     }
-                    std::sort(problem.border_bounds.begin(), problem.border_bounds.end(),
-                        [](const Problem::BorderBound& a, const Problem::BorderBound& b) {
-                            return a.low < b.low || (a.low == b.low && a.index < b.index);
-                        });
+                    // Insertion sort: border X-order barely changes across L-BFGS steps -> O(nb).
+                    for(std::size_t k = 1; k < problem.border_bounds.size(); ++k) {
+                        auto cur = problem.border_bounds[k];
+                        std::size_t j = k;
+                        while(j > 0 && (cur.low < problem.border_bounds[j-1].low ||
+                              (cur.low == problem.border_bounds[j-1].low && cur.index < problem.border_bounds[j-1].index))) {
+                            problem.border_bounds[j] = problem.border_bounds[j-1];
+                            --j;
+                        }
+                        problem.border_bounds[j] = cur;
+                    }
                     const double margin = margin_guard
                         ? std::max(p.overlap_space, 6e-7*std::max({1.0, problem.root_penalty_scale, max_abs_c}))
                         : std::max(p.overlap_space, 0.0);
@@ -827,6 +840,7 @@ static int uvck_solve_impl(const Input* input,double* output,Output* stats) noex
                 // Helper to run either FP32 Sprint (is_f32=true) or FP64 Polish (is_f32=false)
                 I total_accepted = 0;
                 bool hit_early_subspace = false;
+                bool f32_stalled = false;
                 auto run_phase = [&](bool is_f32, CUdeviceptr& x_ptr, CUdeviceptr& cand_ptr,
                                      CUdeviceptr& g_ptr, CUdeviceptr& next_g_ptr, CUdeviceptr dir_ptr,
                                      CUdeviceptr inv_diag_ptr, CUdeviceptr held_ptr,
@@ -850,11 +864,22 @@ static int uvck_solve_impl(const Input* input,double* output,Output* stats) noex
                     const CUfunction k_sy = is_f32 ? drv.sy_ymy_block_f32 : drv.sy_ymy_block_d;
                     const CUfunction k_mfs = is_f32 ? drv.max_flip_step_block_f32 : drv.max_flip_step_block_d;
                     const CUfunction k_gb = is_f32 ? drv.gather_border_f32 : drv.gather_border_d;
+                    const CUfunction k_gupd = is_f32 ? drv.gram_update_block_f32 : drv.gram_update_block_d;
+                    const CUfunction k_ldots = is_f32 ? drv.lbfgs_dots_block_f32 : drv.lbfgs_dots_block_d;
+                    const CUfunction k_ldir = is_f32 ? drv.lbfgs_dir_slope_block_f32 : drv.lbfgs_dir_slope_block_d;
+                    CUdeviceptr s_pool_p = is_f32 ? c.s_pool_f : c.s_pool_d;
+                    CUdeviceptr y_pool_p = is_f32 ? c.y_pool_f : c.y_pool_d;
+                    const int pool_stride = int(2 * c.cap_n);
                     CUdeviceptr inv_p = is_f32 ? c.inv_f : c.inverse;
                     CUdeviceptr w_p = is_f32 ? c.weights_f : c.weights;
                     CUdeviceptr j_p = is_f32 ? c.j_f : c.j;
                     CUdeviceptr gu_p = is_f32 ? c.gu_f : c.result;
                     CUdeviceptr penw_p = is_f32 ? c.pen_w_f : c.pen_w_d;
+                    auto pack_slots = [](const int* slots, int len) noexcept -> unsigned long long {
+                        unsigned long long pv = 0;
+                        for(int i = 0; i < len; ++i) pv |= (static_cast<unsigned long long>(slots[i] & 15) << (4 * i));
+                        return pv;
+                    };
 
                     auto l_project = [&](CUdeviceptr vptr) {
                         if(nsets > 0) {
@@ -956,6 +981,7 @@ static int uvck_solve_impl(const Input* input,double* output,Output* stats) noex
 
                     int ring_slots[GPU_HIST_LIMIT]{};
                     int hist_len = 0;
+                    int spare_slot = GPU_HIST_LIMIT;
                     double checkpoint_energy = e;
                     I phase_accepted = 0;
                     const double grad_tol = is_f32 ? 1e-4 : 1e-6;
@@ -985,6 +1011,7 @@ static int uvck_solve_impl(const Input* input,double* output,Output* stats) noex
                         if(added) {
                             problem.witness_i = -1; problem.witness_j = -1;
                             hist_len = 0;
+                            spare_slot = GPU_HIST_LIMIT;
                             drv.check(drv.upload(c.fixed_u8, fixed_h.data(), std::size_t(p.n), st), "pin_fix");
                             drv.check(drv.upload(c.held_d, held_h.data(), 2*p.n*sizeof(double), st), "pin_held");
                             drv.check(drv.upload(c.inv_diag_d, inv_diag_h.data(), 2*p.n*sizeof(double), st), "pin_id");
@@ -1005,45 +1032,21 @@ static int uvck_solve_impl(const Input* input,double* output,Output* stats) noex
 
                     for(I iter = 0; iter < phase_limit; ++iter) {
                         if(p.automatic && g_inf < grad_tol) break;
-                        // Copy g -> dir
+                        // Compact Fused Multi-Dot Gram L-BFGS (4 launches instead of ~52)
                         {
-                            int n2_v = n2;
-                            void* ca[] = {&n2_v, &g_ptr, &dir_ptr};
-                            drv.check(drv.launch(k_cp, g_2n, 1, 1, 256, 1, 1, 0, st, ca, nullptr), "cp_dir");
-                        }
-                        // Zero-sync L-BFGS two-loop
-                        for(int idx = hist_len - 1; idx >= 0; --idx) {
-                            int slot = ring_slots[idx], n2_v = n2, nb_v = rb_2n_i;
-                            CUdeviceptr sp = s_hist[slot], yp = y_hist[slot];
-                            void* da[] = {&n2_v, &sp, &dir_ptr, &c.block_buf0};
-                            drv.check(drv.launch(k_dot, rb_2n, 1, 1, 256, 1, 1, 0, st, da, nullptr), "dot_b");
-                            void* ra[] = {&nb_v, &c.block_buf0, &c.scalars, &slot};
-                            drv.check(drv.launch(drv.reduce_alpha, 1, 1, 1, 256, 1, 1, 0, st, ra, nullptr), "red_a");
-                            int aslot = SC_ALPHA_BASE + slot; double sgn = -1.0;
-                            void* aa[] = {&n2_v, &dir_ptr, &yp, &c.scalars, &aslot, &sgn};
-                            drv.check(drv.launch(k_axpy, g_2n, 1, 1, 256, 1, 1, 0, st, aa, nullptr), "axpy_b");
-                        }
-                        {
-                            int n2_v = n2, use_g = hist_len > 0 ? 1 : 0;
+                            int n2_v = n2, pstr = pool_stride, hl = hist_len, nb_v = rb_2n_i;
+                            unsigned long long pslots = pack_slots(ring_slots, hist_len);
+                            if(hist_len > 0) {
+                                void* da[] = {&n2_v, &pstr, &hl, &pslots, &s_pool_p, &y_pool_p, &inv_diag_ptr, &g_ptr, &c.gram_blocks};
+                                drv.check(drv.launch(k_ldots, rb_2n, 1, 1, 256, 1, 1, 0, st, da, nullptr), "lbfgs_dots");
+                                void* wa[] = {&nb_v, &hl, &pslots, &c.gram_blocks, &c.scalars, &c.gram_state};
+                                drv.check(drv.launch(drv.lbfgs_weights, 1, 1, 1, 256, 1, 1, 0, st, wa, nullptr), "lbfgs_w");
+                            }
                             double isc = init_scale, mdisp = max_disp;
-                            void* sa[] = {&n2_v, &dir_ptr, &inv_diag_ptr, &c.scalars, &use_g, &isc, &mdisp};
-                            drv.check(drv.launch(k_sdiag, g_2n, 1, 1, 256, 1, 1, 0, st, sa, nullptr), "sdiag");
-                        }
-                        for(int idx = 0; idx < hist_len; ++idx) {
-                            int slot = ring_slots[idx], n2_v = n2, nb_v = rb_2n_i;
-                            CUdeviceptr sp = s_hist[slot], yp = y_hist[slot];
-                            void* da[] = {&n2_v, &yp, &dir_ptr, &c.block_buf0};
-                            drv.check(drv.launch(k_dot, rb_2n, 1, 1, 256, 1, 1, 0, st, da, nullptr), "dot_f");
-                            void* ra[] = {&nb_v, &c.block_buf0, &c.scalars, &slot};
-                            drv.check(drv.launch(drv.reduce_beta, 1, 1, 1, 256, 1, 1, 0, st, ra, nullptr), "red_b");
-                            int bslot = SC_BETA; double sgn = 1.0;
-                            void* aa[] = {&n2_v, &dir_ptr, &sp, &c.scalars, &bslot, &sgn};
-                            drv.check(drv.launch(k_axpy, g_2n, 1, 1, 256, 1, 1, 0, st, aa, nullptr), "axpy_f");
-                        }
-                        {
-                            int n2_v = n2, nb_v = rb_2n_i, sl = SC_SLOPE;
-                            void* na[] = {&n2_v, &dir_ptr, &g_ptr, &c.block_buf0};
-                            drv.check(drv.launch(k_ndot, rb_2n, 1, 1, 256, 1, 1, 0, st, na, nullptr), "ndot");
+                            void* dsa[] = {&n2_v, &pstr, &hl, &pslots, &s_pool_p, &y_pool_p, &inv_diag_ptr, &g_ptr,
+                                           &c.scalars, &c.gram_state, &isc, &mdisp, &dir_ptr, &c.block_buf0};
+                            drv.check(drv.launch(k_ldir, rb_2n, 1, 1, 256, 1, 1, 0, st, dsa, nullptr), "lbfgs_dir");
+                            int sl = SC_SLOPE;
                             void* ra[] = {&nb_v, &c.block_buf0, &c.scalars, &sl};
                             drv.check(drv.launch(drv.reduce_sum_to_slot, 1, 1, 1, 256, 1, 1, 0, st, ra, nullptr), "rslope");
                         }
@@ -1060,6 +1063,7 @@ static int uvck_solve_impl(const Input* input,double* output,Output* stats) noex
                         double slope = c.staging_scalars[SC_SLOPE];
                         if(c.staging_scalars[SC_RESET_FLAG] > 0.5) {
                             hist_len = 0;
+                            spare_slot = GPU_HIST_LIMIT;
                             int n2_v = n2, nb_v = rb_2n_i, sl = SC_SLOPE;
                             void* da[] = {&n2_v, &g_ptr, &dir_ptr, &c.block_buf0};
                             drv.check(drv.launch(k_dot, rb_2n, 1, 1, 256, 1, 1, 0, st, da, nullptr), "dot_rst");
@@ -1084,7 +1088,7 @@ static int uvck_solve_impl(const Input* input,double* output,Output* stats) noex
                             if(search == 1 && !border_ok && !used_border_ccd && problem.witness_i >= 0) {
                                 used_border_ccd = true;
                                 double t_ccd = compact_border_ccd(curr_border_uv.data(), c.staging_border, problem.witness_i, problem.witness_j);
-                                step = (t_ccd < 1.0) ? std::min(0.5, std::max(0.75*t_ccd, 1e-12)) : 0.5;
+                                step = (t_ccd < 1.0) ? std::min(0.5, std::max(0.75 * t_ccd, 1e-12)) : 0.5;
                             } else if(search == 1 && border_ok && problem.flip_rejected && !used_analytic && analytic_bound) {
                                 used_analytic = true;
                                 int nti_v = nti, nb_v = rb_nt_i, sl = SC_TMIN;
@@ -1124,14 +1128,15 @@ static int uvck_solve_impl(const Input* input,double* output,Output* stats) noex
                         }
 
                         if(!accepted) {
-                            if(is_f32) break; // Hand off immediately to FP64 polish on FP32 step limit
+                            if(is_f32) { f32_stalled = true; break; } // Hand off to FP64 polish on FP32 step limit
                             if(try_pin_gpu()) continue;
                             if(hist_len == 0) break;
                             hist_len = 0;
+                            spare_slot = GPU_HIST_LIMIT;
                             continue;
                         }
 
-                        int next_slot = (hist_len < GPU_HIST_LIMIT) ? hist_len : ring_slots[0];
+                        int next_slot = (hist_len < GPU_HIST_LIMIT) ? hist_len : spare_slot;
                         l_grad(cand_ptr, next_g_ptr);
                         {
                             int n2_v = n2, nb_v = rb_2n_i;
@@ -1144,12 +1149,29 @@ static int uvck_solve_impl(const Input* input,double* output,Output* stats) noex
                         sync_sc(12);
                         const double sy = c.staging_scalars[SC_SY], ymy = c.staging_scalars[SC_YMY];
                         if(sy > 1e-14 && std::isfinite(sy) && std::isfinite(ymy)) {
+                            int old_slots[GPU_HIST_LIMIT]{};
+                            int old_len = 0;
                             if(hist_len < GPU_HIST_LIMIT) {
+                                old_len = hist_len;
+                                for(int k = 0; k < old_len; ++k) old_slots[k] = ring_slots[k];
                                 ring_slots[hist_len++] = next_slot;
                             } else {
+                                int evicted = ring_slots[0];
+                                old_len = GPU_HIST_LIMIT - 1;
+                                for(int k = 0; k < old_len; ++k) old_slots[k] = ring_slots[k+1];
                                 for(int k = 0; k < GPU_HIST_LIMIT - 1; ++k) ring_slots[k] = ring_slots[k+1];
                                 ring_slots[GPU_HIST_LIMIT - 1] = next_slot;
+                                spare_slot = evicted;
                             }
+                            // Async Gram matrix update on stream (zero extra sync)
+                            int n2_v = n2, pstr = pool_stride, ol = old_len, nsl = next_slot, nb_v = rb_2n_i;
+                            unsigned long long pold = pack_slots(old_slots, old_len);
+                            if(old_len > 0) {
+                                void* ga[] = {&n2_v, &pstr, &ol, &pold, &nsl, &s_pool_p, &y_pool_p, &inv_diag_ptr, &c.gram_blocks};
+                                drv.check(drv.launch(k_gupd, rb_2n, 1, 1, 256, 1, 1, 0, st, ga, nullptr), "gupd");
+                            }
+                            void* gra[] = {&nb_v, &ol, &pold, &nsl, &c.gram_blocks, &c.scalars, &c.gram_state};
+                            drv.check(drv.launch(drv.gram_update_reduce, 1, 1, 1, 256, 1, 1, 0, st, gra, nullptr), "gupd_r");
                         }
                         std::swap(x_ptr, cand_ptr);
                         std::swap(g_ptr, next_g_ptr);
@@ -1205,8 +1227,9 @@ static int uvck_solve_impl(const Input* input,double* output,Output* stats) noex
                                     break;
                                 }
                             }
+                            const double e_floor = (!problem.soft && p.nt >= 4096) ? 1e-3 : 1e-12;
                             if(direction_ready && (!overlap_progress || total_accepted >= 100) && reduction >= 0.0 &&
-                                    reduction <= tolerance * std::max(std::abs(e), 1e-12)) {
+                                    reduction <= tolerance * std::max(std::abs(e), e_floor)) {
                                 if(g_inf > 1e-3 && try_pin_gpu()) continue;
                                 break;
                             }
@@ -1217,7 +1240,9 @@ static int uvck_solve_impl(const Input* input,double* output,Output* stats) noex
                 // Phase 1: FP32 GPU-Resident L-BFGS Sprint (skip on stiff penalty >= 1e4 where FP32 hits 7-digit wall)
                 const bool use_f32_sprint = !(problem.soft && p.strength >= 1e4);
                 const I f64_reserve = p.automatic ? 250 : std::min<I>(12, std::max<I>(4, limit / 4));
-                const I f32_limit = use_f32_sprint ? (p.automatic ? std::min<I>(limit, 75) : std::max<I>(0, limit - f64_reserve)) : 0;
+                const I f32_limit = use_f32_sprint
+                    ? (p.automatic ? std::min<I>(limit, 75) : std::max<I>(0, limit - f64_reserve))
+                    : 0;
                 CUdeviceptr x_d_cur = c.x_d, cand_d_cur = c.cand_d, g_d_cur = c.g_d, ng_d_cur = c.next_g_d;
                 double final_e = e_d0, final_ginf = INF;
 
@@ -1270,6 +1295,7 @@ static int uvck_solve_impl(const Input* input,double* output,Output* stats) noex
                     if(ho_border_ok && std::isfinite(e_ho) && e_ho <= e_d0) {
                         std::swap(x_d_cur, cand_d_cur);
                         final_e = e_ho;
+                        final_ginf = std::isfinite(g_f) ? g_f : 0.0;
                     } else {
                         hit_early_subspace = false;
                         total_accepted = 0;
@@ -1288,9 +1314,12 @@ static int uvck_solve_impl(const Input* input,double* output,Output* stats) noex
                 }
 
                 // Phase 2: FP64 GPU-Resident Exact Polish
-                const I f64_limit = hit_early_subspace ? 0 : (p.automatic ? std::max<I>(250, limit - total_accepted) : f64_reserve);
-                run_phase(false, x_d_cur, cand_d_cur, g_d_cur, ng_d_cur, c.dir_d, c.inv_diag_d, c.held_d,
-                          c.s_hist_d, c.y_hist_d, f64_limit, final_e, final_ginf);
+                const I f64_limit = hit_early_subspace ? 0
+                    : (p.automatic ? std::max<I>(250, limit - total_accepted) : f64_reserve);
+                if(f64_limit > 0) {
+                    run_phase(false, x_d_cur, cand_d_cur, g_d_cur, ng_d_cur, c.dir_d, c.inv_diag_d, c.held_d,
+                              c.s_hist_d, c.y_hist_d, f64_limit, final_e, final_ginf);
+                }
 
                 // Download final FP64 UVs once
                 drv.check(drv.download(c.staging_out, x_d_cur, 2*p.n*sizeof(double), st), "dl_final");
@@ -1565,12 +1594,47 @@ API int uvck_deform(I n,I ne,const I* edges,const double* weights,const double* 
 // Per-corner UV unions preserve the Python ordered union's representative IDs.
 API int uvck_uv_groups(I n,const I* vertices,const double* uv,double epsilon,I* output) noexcept {
     try {if(n<0 || !vertices || !uv || !output || epsilon<0 || !std::isfinite(epsilon)) return -1;
-        std::vector<I> parent(n);std::iota(parent.begin(),parent.end(),0);std::map<I,std::vector<I>> groups;
-        for(I i=0;i<n;++i) groups[vertices[i]].push_back(i);
+        if(n==0) return 0;
+        std::vector<I> parent(n);std::iota(parent.begin(),parent.end(),0);
         auto root=[&](I i) {while(parent[i]!=i) {parent[i]=parent[parent[i]];i=parent[i];}return i;};
-        for(const auto& item:groups) {const auto& members=item.second;
-            for(std::size_t a=0;a<members.size();++a) for(std::size_t b=a+1;b<members.size();++b) {
-                I i=members[a],j=members[b];if(std::abs(uv[2*i]-uv[2*j])<=epsilon && std::abs(uv[2*i+1]-uv[2*j+1])<=epsilon) parent[root(i)]=root(j);
+        I min_v=vertices[0],max_v=vertices[0];
+        for(I i=1;i<n;++i) {if(vertices[i]<min_v) min_v=vertices[i];if(vertices[i]>max_v) max_v=vertices[i];}
+        if(min_v>=0 && static_cast<std::size_t>(max_v)<static_cast<std::size_t>(n)*4+65536) {
+            const std::size_t nv=static_cast<std::size_t>(max_v)+1;
+            std::vector<std::uint32_t> off(nv+1,0);
+            for(I i=0;i<n;++i) ++off[static_cast<std::size_t>(vertices[i])+1];
+            for(std::size_t v=0;v<nv;++v) off[v+1]+=off[v];
+            std::vector<std::uint32_t> cur=off;
+            std::vector<I> members(static_cast<std::size_t>(n));
+            for(I i=0;i<n;++i) members[cur[static_cast<std::size_t>(vertices[i])]++]=i;
+            for(std::size_t v=0;v<nv;++v) {
+                const std::uint32_t lo=off[v],hi=off[v+1];
+                for(std::uint32_t a=lo;a<hi;++a) {
+                    const I i=members[a];
+                    const double ui=uv[2*i],vi=uv[2*i+1];
+                    for(std::uint32_t b=a+1;b<hi;++b) {
+                        const I j=members[b];
+                        if(std::abs(ui-uv[2*j])<=epsilon && std::abs(vi-uv[2*j+1])<=epsilon) parent[root(i)]=root(j);
+                    }
+                }
+            }
+        } else {
+            std::vector<std::pair<I,I>> pairs;
+            pairs.reserve(static_cast<std::size_t>(n));
+            for(I i=0;i<n;++i) pairs.emplace_back(vertices[i],i);
+            std::sort(pairs.begin(),pairs.end());
+            for(std::size_t lo=0;lo<pairs.size();) {
+                std::size_t hi=lo+1;
+                while(hi<pairs.size() && pairs[hi].first==pairs[lo].first) ++hi;
+                for(std::size_t a=lo;a<hi;++a) {
+                    const I i=pairs[a].second;
+                    const double ui=uv[2*i],vi=uv[2*i+1];
+                    for(std::size_t b=a+1;b<hi;++b) {
+                        const I j=pairs[b].second;
+                        if(std::abs(ui-uv[2*j])<=epsilon && std::abs(vi-uv[2*j+1])<=epsilon) parent[root(i)]=root(j);
+                    }
+                }
+                lo=hi;
             }
         }
         for(I i=0;i<n;++i) output[i]=root(i);return 0;
