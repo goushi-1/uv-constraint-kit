@@ -9,7 +9,8 @@
 | Previous published release, 1.7.57 | CPU native reference-frame batching; solver equations unchanged. Final package, numeric, integration, GPU, GUI and modal checks passed. 已发布版，列出的最终验收均已通过。 |
 | Previous published release, 1.7.65 | P3 exact subspace handoff, `float32`-safe boundary guard, active-set contact pinning, and `numeric_stage` packaging parity (48 members). |
 | Previous milestone, 1.7.66 | P3-E overhead cuts (CSR spatial hash, vectorized probes/borders), P3-A early subspace handoff, lazy P3-B analytic step (`nt >= 32768`), and `build_native.py --numeric`. 上一里程碑：全量 P2 62/62 通过、8 轮 ABBA+BAAB 确定性通过（`-57.73%` vs 1.7.62、`-42.21%` vs 1.7.65）。 |
-| Current release, 1.9.0 | Whole-island Quad-Flow DAG `Quadrify` (concave & poled pure-quad islands), per-island self-overlap-only `Prevent overlaps` solving with exact-subspace polish, freshly compiled CUDA `compute_86` mixed-precision GPU solver (NVIDIA SM 8.6+ / RTX 30/40/50, FP32 sprint + FP64 final polish) & fused CPU/Reader/Python optimizations (`-79.90%` / `4.98x` vs `1.7.62`), upgraded `Circularize`/`Rectify` (free inner holes, ear-safe corners, 3D sync-select fallback), collapsible pre-mark Solve Presets drawer, and `uv.uvck_distribute_edges`. 当前正式版：9/9 宿主测试（`test_v190_host` 11 用例）、全量 P2 62/62 与 8 轮 ABBA+BAAB（`-79.90%` / `4.98x` vs 1.7.62、`-75.47%` vs 1.7.65）全过。 |
+| Previous published release, 1.9.0 | Whole-island Quad-Flow DAG `Quadrify`, per-island self-overlap-only `Prevent overlaps`, freshly compiled CUDA `compute_86` mixed-precision GPU solver (`-79.90%` / `4.98x` vs `1.7.62`), upgraded `Circularize`/`Rectify`, collapsible Solve Presets drawer, and `uv.uvck_distribute_edges`. 上一正式版：9/9 宿主测试、全量 P2 62/62 与 8 轮 ABBA+BAAB（`-79.90%` / `4.98x` vs 1.7.62）全过。 |
+| Current release, 1.9.1 | Compact fused multi-dot Gram L-BFGS with 9-slot GPU history protection, Galerkin V-cycle multigrid virtual-hole-cap Tutte seeding, 2D SAT + 32-bit CSR overlap checks, flat counting-sort UV grouping, zero-dict `mesh_reader` capture, and in-memory trial solving (`-55.02%` / `2.22x` vs `1.9.0`, `11.11x` vs `1.7.62`). 当前正式版：9/9 宿主测试、全量 P2 62/62（0 硬/软失败）与 8 轮 ABBA+BAAB（`-55.02%` / `2.22x` vs `1.9.0`）全过。 |
 | Earlier previews and `experimental/numeric-trials` | Historical or experimental tracks; their reports do not validate the current package and are not cumulative speed claims. 历史／实验路径，单独保留证据边界。 |
 
 Historical timing values are observations on a particular machine, not a
@@ -47,7 +48,7 @@ included. 旧数据只用于说明开发状态，不替代本仓库的可复跑�
 Historical CPU and CPU+GPU summaries are retained in
 [`publication_checks.json`](../publication_checks.json) and
 [`gpu_publication_checks.json`](../gpu_publication_checks.json); they describe
-1.7.42, not the 1.9.0 release. The 1.9.0 final archive identity and gates are recorded in [release_checks.json](../release_checks.json).
+1.7.42, not the 1.9.1 release. The 1.9.1 final archive identity and gates are recorded in [release_checks.json](../release_checks.json).
 These summaries omit machine paths and raw logs.
 A passed automated check is not user acceptance of every GUI transformation or
 production mesh.
@@ -92,7 +93,20 @@ not establish acceptance for every machine, asset or workflow.
 
 公开恢复输入测试的 384 项是 live BMesh 与给定数字输入、沿用旧 cross oracle 的比较，不使用私有 1.7.54 基线；`--require-native` 要求读取器，但含 NaN 的 topology 用例允许现有 Python fallback。另有独立的 576 项私有 1.7.54 对 1.7.55 直接对照。性能数据是特定机器和有限用例的观测，不承诺通用提速或低于一秒；这些数据与下方历史 1.7.53 对 1.7.51 结果分开，不相加。检查结果仅覆盖所列主机和用例，不代表所有机器、资产或工作流。
 
-## Current release: 1.9.0 / 当前发行版
+## Current release: 1.9.1 / 当前发行版
+
+The 1.9.1 release delivers deep algorithmic and runtime speedups across GPU, CPU, native reader, and Python solver orchestration while preserving all 1.9.0 features and quality invariants: compact fused multi-dot Gram L-BFGS (4 launches/iter with 9-slot spare history protection against `sy <= 1e-14` overwrites) in `gpu_metric.cu`/`engine_gpu.cpp`/`gpu_driver.hpp`, Galerkin aggregation V-cycle multigrid PCG in `uvck_tutte_seed`, 2D SAT fast rejection + compact 32-bit CSR overlap grid + flat 2-pass CSR counting-sort `uvck_uv_groups` + large-mesh-gated (`nt >= 4096`) `1e-3` near-isometric floor in `engine.cpp`, zero-dict `capture_fast` / `read_vert_co` / `loop_triangles_indices` / writable-buffer `write_uv` in `mesh_reader.cpp`, and in-memory protected trials + pure-triangle array pass-through + 1D `uint64` stacked-UV pre-filtering + dense `int32` LUTs across `core.py`/`metric.py`/`recovery.py`/`safety.py`/`untangle.py`/`ops.py` (retaining exact `np.linalg.det` / `np.linalg.inv` precision).
+
+| Evidence | Status |
+| --- | --- |
+| Final ZIP | 49 members, 787,177 bytes, SHA-256 `79e59b7cac82fc16650b4dd96e40c15cdb6486ee7ac7cc4eff259a9ab4143975`; 49/49 byte-for-byte parity between `blender --command extension build` and `scripts/package.py --require-gpu --require-reader --require-numeric` |
+| Unit & tree checks | `test_safety.py` (18/18), `test_native.py --gpu` (CPU + GPU + same-device bitwise determinism + bad-PTX retry), `test_package.py` (10 tests), `check_public_tree.py` (`source_only=true`, 83 files) |
+| Blender 5.3.0 host tests | 9/9 passed (`test_host`, `test_v190_host` [11 cases], `test_quad_grid_host`, `test_selection_host`, `test_transaction_state_host`, `test_recovery_input_host`, `test_gpu_host`, `test_gui_host`, `test_modal_host`) |
+| P2 31-case (62-op) suite vs 1.7.62 | Passed: `hard_failures=0`, `soft_failures=0`, `0` overlaps/crossings/flips/nonfinite, `27/31` exact-zero mark residuals |
+| 8-run CPU-0 pinned ABBA+BAAB (1.9.0 → 1.9.1) | Passed: `determinism_ok=true`, `hard_failures_vs_1762=0`, `soft_failures_vs_1762=0`, `hard_failures_vs_190=0`; 12-op total median `6.8207s → 3.0681s` (`-55.02%`, `2.22x` vs `1.9.0`; `11.11x` vs `1.7.62`'s `34.0984s` baseline); `coastal mark` `1.0319s` (`-53.69%`), `coastal clear` `0.3063s` (`-47.85%`), `rocks mark` `0.7632s` (`-66.38%`), `rocks clear` `0.3017s` (`-46.94%`), `multi mark` `0.1877s` (`-51.81%`), `multi clear` `0.1219s` (`-45.12%`); total evals `2915` (`-9.78%` vs `1.9.0`'s `3231`, `-80.45%` vs `1.7.62`'s `14912`) |
+| Isolated Blender 5.3.0 lifecycle | Clean install + `1.9.0 -> 1.9.1` upgrade + reinstall + mark/clear + undo/redo + CPU/GPU switch + F9 & sidebar visual check |
+
+## Previous release: 1.9.0 / 上一发行版：1.9.0
 
 The 1.9.0 release delivers whole-island Quad-Flow DAG `Quadrify` (supporting concave and pole-containing pure-quad islands while preserving regular `quad_grid.py` exact grids and partial quad-strip fallback on mixed islands), per-island self-overlap-only `Prevent overlaps` solving (ignoring cross-island overlap so each island solves cleanly in place for downstream packing + strictly gated clean exact-subspace first pass + gentle `st=1.0` contact-barrier continuation + post-convergence exact-subspace polish), freshly compiled CUDA `compute_86` mixed-precision full-resident GPU solver (`gpu_metric.cu`, `build_gpu.py`, `engine_gpu.cpp`, `gpu_driver.hpp` via NVRTC 12.4 targeting NVIDIA SM 8.6+ / RTX 30/40/50, FP32 L-BFGS main sprint + FP64 final exact polish, zero-atomic deterministic reductions), fused single-pass CPU `engine.cpp`, `PyObject_GetBuffer` fast-path stable-ABI `mesh_reader.cpp`, rebuilt `numeric_stage.cpp`, upgraded `Circularize` and `Rectify` (freed unconstrained inner holes via virtual-hole-cap Tutte harmonic map, ear-safe DP corner selection, 3D sync-select fallback, similarity area matching), narrow-panel 2-row overlay width layout, the default-collapsed Solve Presets sidebar drawer (`Prevent overlaps`, `Fix boundary`, `Use density map`), `uv.uvck_distribute_edges` (`Even` / `Geometry`), and refreshed visual documentation (`quadrify.svg`, `distribute-edges.svg`).
 

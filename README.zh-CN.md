@@ -4,16 +4,16 @@
 
 **在 Blender 中，把需要控制的 UV 边保持为直线、圆形或方形，让岛屿其余部分围绕这些约束调整。**
 
-> **1.9.0 正式版：Windows x64 CPU+GPU，附原生读取器。**
-> [下载安装包](https://github.com/goushi-1/uv-constraint-kit/releases/download/v1.9.0/uv_constraint_kit-1.9.0.zip)
+> **1.9.1 正式版：Windows x64 CPU+GPU，附原生读取器。**
+> [下载安装包](https://github.com/goushi-1/uv-constraint-kit/releases/download/v1.9.1/uv_constraint_kit-1.9.1.zip)
 > · [查看验收范围](docs/VALIDATION.md)。
 
 选中一段边，可以添加水平、垂直或直线约束；选中一个完整闭合环，可以把开孔变圆，
 或把边界整理成长方形。开启「标记后自动优化」时，添加或解除约束后，相关 UV 岛会随之
 优化。约束会保留下来，供后续优化继续使用，而不只是当次把选区对齐。
 
-[1.9.0 发行页](https://github.com/goushi-1/uv-constraint-kit/releases/tag/v1.9.0)
-提供 **`uv_constraint_kit-1.9.0.zip`**。需要 **Blender 5.2+**。
+[1.9.1 发行页](https://github.com/goushi-1/uv-constraint-kit/releases/tag/v1.9.1)
+提供 **`uv_constraint_kit-1.9.1.zip`**。需要 **Blender 5.2+**。
 [安装包身份](release_checks.json)。
 [查看已知问题](docs/KNOWN_ISSUES.md)。
 符合条件的大型求解会自动使用 GPU；小网格和部分特殊求解仍使用 CPU。GPU 需要
@@ -21,15 +21,12 @@ NVIDIA 计算能力 **8.6+** 显卡（覆盖 RTX 30/40/50 系，本机在 RTX 40
 Toolkit。其它硬件或不支持的 GPU 环境会使用 CPU 路径。
 已发布的版本见[历史发行版](https://github.com/goushi-1/uv-constraint-kit/releases)。
 
-## 1.9.0 的变化
+## 1.9.1 的变化
 
-- **全常驻混合精度 GPU 求解器（`compute_86`）**：使用 NVRTC 12.4 全新编译面向 `compute_86`（SM 8.6+，覆盖 RTX 30/40/50 系，本机 RTX 40 系实测）的 `gpu_metric.cu` PTX，在显存内完成 FP32 主冲刺 + 校验后 FP64 末段精确抛光（零原子确定性规约、零同步标量槽，同设备位一致确定性 `determinism_ok=true`，零翻转/零自重叠，约束残差 `<= 0.05°`）。
-- **整岛四边流 DAG 四边形化（`Quadrify`）**：规则纯四边形岛保持 `quad_grid.py` 精确整数网格路径；针对含内部极点与凹口的整块纯四边形岛，新增整岛无环四边流（Quad-Flow DAG）求解路径（解决 `"Different UV vertices occupy the same grid point"` 报错，严格保持固定点、用户已有约束、岛屿面积与零翻转/零重叠），并配合 `metric.py` 约束打包缓存与 `quad_grid.py` 批量 UV 读取提速；混合多边形岛仍保留局部无极点四边条带拉直路径。
-- **带孔与凹边界真实模型的圆形化 / 矩形化强化**：无约束内孔不再强制钉死在原位，改用虚拟孔帽 Tutte 嵌入（自动开启岛内防自重叠保护）随外边界自由松弛；支持自适应等比缩放精确保持 `1e-5` 面积（仅在手工固定点导致无法严格等比时回退至有界容差）；矩形化新增防共线边界耳/弦 DP 角点选择大幅提升复杂有机网格通过率；补齐 3D 视口同步选择（`use_uv_select_sync=True` 且 `uv_select_sync_valid=False`）回退。
-- **单岛自重叠专用的「防止重叠」求解**：将优化、圆形化、矩形化、四边形化与边均匀分布中的「防止重叠」统一收敛为**仅防止单岛内部自重叠**（不拦截也不因擦碰邻岛而偏移独立岛屿，便于后续统一打包）；优先在严格 0 翻转 / 0 岛内自交校验下尝试纯净精确子空间求解，回退至软接触屏障与 `SoftMetric` 预条件器时从温和起点（`st=1.0`）起步并在收敛后执行精确子空间抛光。
-- **CPU / Reader / Python 性能与窄面板排版优化**：全新编译 `uvck_engine`（单趟融合梯度消除 `gu[4*nt]` 缓冲流量、倒数分支移除冗余 `sqrt`、能量/梯度复用接触对缓存、`RecentTriangles`、`uvck_find_self_overlap_pair`、`uvck_filter_acyclic`、解析 CCD、`n <= 8192` `SoftMetric`）与稳定 ABI `uvck_reader`（`PyObject_GetBuffer` 原生 `float[2]`/`double[2]` 快速坐标读取 + 批量读写 + `read_uv_select` 纯 Python 回退），并将侧边栏底部的「显示约束边颜色」与「线宽」调整为双行紧凑布局避免窄面板英文截断。
-- **默认折叠「求解预设」抽屉与边均匀分布（`uv.uvck_distribute_edges`）**：侧边栏新增默认折叠「求解预设」（`防止重叠`、`固定边界条件`、`使用密度贴图`）而不改既有默认值与外部饼菜单算子 ID；新增一次性「边均匀分布」支持**等距分布**与**按模型边长**比例重分布并安全松弛其余面。
-- **Blender 5.3.0 实测通过**：49/49 成员与 `blender --command extension build` 逐字节一致；9/9 宿主测试全过（`test_v190_host.py` 扩展至 11 项用例，覆盖 UI/图标/汉化、含极点整岛 Quadrify、单岛自重叠与阶梯防折返、边均匀分布、带孔岛自由松弛、防共线矩形化、3D 同步选择与钉锁面积回退）；31 用例（62 操作）P2 门禁全过（`hard_failures=0`、`soft_failures=0`、62/62 零重叠/零翻转、`27/31` 精确零残差）；8 轮 CPU-0 绑核 ABBA+BAAB 确定性通过（`7.3209s` 总中位耗时，较 `1.7.62` 的 `36.4286s` 降 `79.90%` / 提速 `4.98x`，较 `1.7.65` 的 `29.8393s` 降 `75.47%`；`coastal mark` `2.3069s`、`coastal clear` `0.6371s`、`rocks mark` `2.5262s`、`rocks clear` `0.6060s`、`multi mark` `0.4167s`）；并完成 `1.7.66 -> 1.9.0` 隔离升级/F9/CPU+GPU 验收。
+- **GPU 紧凑融合多点积 Gram L-BFGS 与 9 槽历史防污染修复（`compute_86`）**：在 `gpu_metric.cu`、`engine_gpu.cpp` 与 `gpu_driver.hpp` 中用 4 次零原子确定性融合 Gram 核函数替代约 52 次双循环发射，新增第 9 个备用历史槽避免 `sy <= 1e-14` 时覆写活跃历史向量，并保留持久化插入排序边界检测。
+- **Galerkin 聚合 V 循环多重网格 Tutte 种子与 2D SAT 自重叠引擎**：在 `engine.cpp` 中将 `uvck_tutte_seed` 升级为紧凑 Galerkin 多重网格 PCG 求解器（`rocks mark` 较 `1.9.0` 提速 `2.97x` / 降 `66.38%`，且 P95 面积畸变下降 `95.3%`）；以两趟扁平 CSR 计数排序替代 `uvck_uv_groups` 中的 `std::map`；以 2D SAT 快速剔除与 32 位紧凑 CSR 空间网格加速自重叠检测；并将近等距 `1e-3` 能量下限限定在大网格（`nt >= 4096`）以确保小网格零精度损失。
+- **零字典 `mesh_reader.cpp` 采集与内存试算链路**：在 `mesh_reader.cpp` 新增 `capture_fast`、`read_vert_co`、`loop_triangles_indices` 及可写缓冲直写快路；在 `core.py`、`metric.py`、`recovery.py`、`safety.py`、`untangle.py` 与 `ops.py` 落地内存试算、纯三角数组直通、1D `uint64` 行哈希堆叠 UV 预筛、懒加载拓扑缓存与稠密 `int32` 查找表，同时保留完整 `np.linalg.det` / `np.linalg.inv` 精度以消除浮点漂移。
+- **Blender 5.3.0 实测通过**：49/49 成员与 `blender --command extension build` 逐字节一致；全部单元测试（`test_safety.py` 18 项、`test_native.py --gpu`、`test_package.py` 10 项、`check_public_tree.py` 83 文件）与 9/9 Blender 5.3.0 宿主测试全过；31 用例（62 操作）P2 门禁较 `1.7.62` 全过（`hard_failures=0`、`soft_failures=0`、62/62 零重叠/零翻转、`27/31` 精确零残差）；8 轮 CPU-0 绑核 ABBA+BAAB 较 `1.9.0` 确定性通过（12 操作总中位耗时 `6.8207s -> 3.0681s`，降 `55.02%` / 提速 `2.22x`，较 `1.7.62` 基准 `34.0984s` 提速 `11.11x`；`coastal mark` `1.0319s`、`coastal clear` `0.3063s`、`rocks mark` `0.7632s`、`rocks clear` `0.3017s`、`multi mark` `0.1877s`、`multi clear` `0.1219s`）；并完成 `1.9.0 -> 1.9.1` 隔离升级、重装、F9 与 CPU/GPU 验收。
 
 ## 从已有 UV 开始
 
@@ -178,7 +175,7 @@ Toolkit。其它硬件或不支持的 GPU 环境会使用 CPU 路径。
 
 ## 从源码构建
 
-Python 负责 Blender 界面、选区、撤回和叠加层，C++17 引擎负责数值计算。1.9.0 全新编译了全部原生组件：CPU 引擎（`engine.cpp`）、CUDA GPU 宿主库与 `compute_86` PTX（`engine_gpu.cpp`、`gpu_driver.hpp`、`gpu_metric.cu`、`build_gpu.py`）、稳定 ABI 读取器（`mesh_reader.cpp`）与 `numeric_stage`（`numeric_stage.cpp`），继续支持 `scripts/build_native.py --numeric` 与 `scripts/package.py --require-numeric`。原生构建面向
+Python 负责 Blender 界面、选区、撤回和叠加层，C++17 引擎负责数值计算。1.9.1 全新编译了全部原生组件：CPU 引擎（`engine.cpp`）、CUDA GPU 宿主库与 `compute_86` PTX（`engine_gpu.cpp`、`gpu_driver.hpp`、`gpu_metric.cu`、`build_gpu.py`）、稳定 ABI 读取器（`mesh_reader.cpp`）与 `numeric_stage`（`numeric_stage.cpp`），继续支持 `scripts/build_native.py --numeric` 与 `scripts/package.py --require-numeric`。原生构建面向
 **Windows x64 / MSVC**；宿主检查使用 Blender 5.3.0。从源码构建 CUDA 引擎需要
 CUDA Toolkit / NVRTC 12.4；预构建包只需要支持 SM 8.6+ / CUDA 12.4+ 的 NVIDIA 驱动。读取器运行时使用
 Blender 自带 Python；发行包不包含 Python 或 CUDA 运行时文件。
@@ -187,7 +184,7 @@ Blender 自带 Python；发行包不包含 Python 或 CUDA 运行时文件。
 ```sh
 python scripts/build_native.py --build-dir build/native_gpu_reader --gpu --reader --numeric --python-include "$PYTHON_INCLUDE" --python-library "$PYTHON_LIBRARY" --cuda-include "$CUDA_PATH/include" --nvrtc-dir "$CUDA_PATH/bin"
 python tests/test_native.py --engine-dir build/native_gpu_reader/bin/windows-x64 --gpu
-python scripts/package.py --native-dir build/native_gpu_reader/bin/windows-x64 --require-gpu --require-reader --require-numeric --output dist/uv_constraint_kit-1.9.0.zip
+python scripts/package.py --native-dir build/native_gpu_reader/bin/windows-x64 --require-gpu --require-reader --require-numeric --output dist/uv_constraint_kit-1.9.1.zip
 ```
 
 `--reader` 必须同时提供 `--python-include`（其中有 `Python.h`）和
@@ -220,9 +217,10 @@ blender --background --factory-startup --disable-autoexec --python-exit-code 1 -
 
 ## 版本区分
 
-- 1.9.0 为当前正式版：新增全常驻混合精度 GPU 求解（`compute_86` SM 8.6+ PTX，较 `1.7.62` 降 `79.90%` / `4.98x`）、整岛四边流 DAG `Quadrify`、带孔/凹边界圆形化与矩形化强化（自由内孔、防共线角点、3D 同步选择回退）、单岛自重叠专用「防止重叠」求解、重建全部 CPU/GPU/Reader/numeric 二进制、默认折叠「求解预设」抽屉与 `uv.uvck_distribute_edges`，完成 9/9 宿主测试（`test_v190_host.py` 11 项）、P2 62 操作（0 硬/软失败）、8 轮 ABBA+BAAB 与隔离 Blender 5.3.0 升级验收。
-- 1.7.66 为上一里程碑（P3-E/P3-A/P3-B 提速与 `build_native.py --numeric`）。
-- 1.7.65 为上一公开标签发行版，其记录见 [v1.7.65 标签](https://github.com/goushi-1/uv-constraint-kit/blob/v1.7.65/release_checks.json)。
+- 1.9.1 为当前正式版：落地 GPU 紧凑融合多点积 Gram L-BFGS 与 9 槽历史防污染修复、Galerkin V 循环多重网格 Tutte 种子、2D SAT 与 32 位 CSR 重叠检测、计数排序 UV 分组、零字典 `mesh_reader` 采集与内存试算链路，12 操作中位总耗时较 `1.9.0` 再降 `55.02%`（`2.22x`；较 `1.7.62` 提速 `11.11x`），完成 9/9 宿主测试、P2 62 操作（0 硬/软失败）、8 轮 ABBA+BAAB 与隔离 Blender 5.3.0 `1.9.0 -> 1.9.1` 升级验收。
+- 1.9.0 为上一公开标签发行版，其记录见 [v1.9.0 标签](https://github.com/goushi-1/uv-constraint-kit/blob/v1.9.0/release_checks.json)。
+- 1.7.66 为更早里程碑（P3-E/P3-A/P3-B 提速与 `build_native.py --numeric`）。
+- 1.7.65 为更早公开标签发行版，其记录见 [v1.7.65 标签](https://github.com/goushi-1/uv-constraint-kit/blob/v1.7.65/release_checks.json)。
 - 更早结果分别记录在[验收记录](docs/VALIDATION.md)。
 
 ## 许可

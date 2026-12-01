@@ -1,8 +1,8 @@
 # Build from source / 从源码构建
 
-The 1.9.0 release freshly rebuilds all native binaries: the CPU engine (`engine.cpp`), CUDA GPU host and `compute_86` PTX (`engine_gpu.cpp`, `gpu_driver.hpp`, `gpu_metric.cu`, `build_gpu.py`), stable-ABI reader (`mesh_reader.cpp`), and `numeric_stage` (`numeric_stage.cpp`), and includes `distribute.py` in the `scripts/package.py` allowlist. The final archive has 49 members matching `blender --command extension build`; identity is recorded in [release_checks.json](../release_checks.json).
+The 1.9.1 release freshly rebuilds all native binaries: the CPU engine (`engine.cpp`), CUDA GPU host and `compute_86` PTX (`engine_gpu.cpp`, `gpu_driver.hpp`, `gpu_metric.cu`, `build_gpu.py`), stable-ABI reader (`mesh_reader.cpp`), and `numeric_stage` (`numeric_stage.cpp`), and includes `distribute.py` in the `scripts/package.py` allowlist. The final archive has 49 members matching `blender --command extension build`; identity is recorded in [release_checks.json](../release_checks.json).
 
-1.9.0 正式版全新编译了全部原生组件：CPU 引擎（`engine.cpp`）、CUDA GPU 宿主库与 `compute_86` PTX（`engine_gpu.cpp`、`gpu_driver.hpp`、`gpu_metric.cu`、`build_gpu.py`）、稳定 ABI 读取器（`mesh_reader.cpp`）与 `numeric_stage`（`numeric_stage.cpp`），并在 `scripts/package.py` 打包清单中纳入 `distribute.py`。最终包共 49 个成员且与 `blender --command extension build` 逐字节一致，身份见 [release_checks.json](../release_checks.json)。以下命令是独立的完整重建方法；任何重新编译的制品都需重新验收并记录身份。
+1.9.1 正式版全新编译了全部原生组件：CPU 引擎（`engine.cpp`）、CUDA GPU 宿主库与 `compute_86` PTX（`engine_gpu.cpp`、`gpu_driver.hpp`、`gpu_metric.cu`、`build_gpu.py`）、稳定 ABI 读取器（`mesh_reader.cpp`）与 `numeric_stage`（`numeric_stage.cpp`），并在 `scripts/package.py` 打包清单中纳入 `distribute.py`。最终包共 49 个成员且与 `blender --command extension build` 逐字节一致，身份见 [release_checks.json](../release_checks.json)。以下命令是独立的完整重建方法；任何重新编译的制品都需重新验收并记录身份。
 
 ## Requirements / 工具
 
@@ -93,7 +93,7 @@ stable-ABI import library named exactly `python3.lib`:
 ```sh
 python scripts/build_native.py --build-dir build/native_gpu_reader --gpu --reader --numeric --python-include "$PYTHON_INCLUDE" --python-library "$PYTHON_LIBRARY" --cuda-include "$CUDA_PATH/include" --nvrtc-dir "$CUDA_PATH/bin"
 python tests/test_native.py --engine-dir build/native_gpu_reader/bin/windows-x64 --gpu
-python scripts/package.py --native-dir build/native_gpu_reader/bin/windows-x64 --require-gpu --require-reader --require-numeric --output dist/uv_constraint_kit-1.9.0.zip
+python scripts/package.py --native-dir build/native_gpu_reader/bin/windows-x64 --require-gpu --require-reader --require-numeric --output dist/uv_constraint_kit-1.9.1.zip
 ```
 
 `--numeric` requires NumPy in the active Python interpreter (for example Blender's bundled Python) and emits `numeric_stage.json` alongside `uvck_numeric_<sha16>.dll`; `--require-numeric` fails packaging if that sidecar or metadata is missing or mismatches `numeric_stage.cpp`.

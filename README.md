@@ -5,8 +5,8 @@
 **Keep the UV edges you care about straight or shaped while the rest of the
 island adjusts around them, inside Blender.**
 
-> **Version 1.9.0 — Windows x64 CPU+GPU with native reader.**
-> [Download the extension](https://github.com/goushi-1/uv-constraint-kit/releases/download/v1.9.0/uv_constraint_kit-1.9.0.zip)
+> **Version 1.9.1 — Windows x64 CPU+GPU with native reader.**
+> [Download the extension](https://github.com/goushi-1/uv-constraint-kit/releases/download/v1.9.1/uv_constraint_kit-1.9.1.zip)
 > · [Validation scope](docs/VALIDATION.md).
 
 Select an edge run and give it a horizontal, vertical or straight-line
@@ -15,8 +15,8 @@ cutout. With **Optimize after marking** enabled, the affected island updates
 when you add or remove a constraint. Constraints remain available for later
 optimization, rather than being a one-time alignment.
 
-The [1.9.0 release](https://github.com/goushi-1/uv-constraint-kit/releases/tag/v1.9.0)
-provides **`uv_constraint_kit-1.9.0.zip`**. Requires **Blender 5.2+**.
+The [1.9.1 release](https://github.com/goushi-1/uv-constraint-kit/releases/tag/v1.9.1)
+provides **`uv_constraint_kit-1.9.1.zip`**. Requires **Blender 5.2+**.
 [Package identity](release_checks.json).
 [Known issues](docs/KNOWN_ISSUES.md).
 Eligible large solves use the GPU automatically; small meshes and some special
@@ -26,15 +26,12 @@ a driver supporting CUDA 12.4+. The prebuilt extension does not require the CUDA
 Toolkit. Other hardware and unsupported GPU setups use the CPU path. Published
 builds remain in the [release history](https://github.com/goushi-1/uv-constraint-kit/releases).
 
-## What changed in 1.9.0
+## What changed in 1.9.1
 
-- **Full GPU-resident mixed-precision solver (`compute_86`)**: Freshly compiled `gpu_metric.cu` PTX targeting `compute_86` (SM 8.6+, covering RTX 30/40/50; validated on local RTX 40-series) running an FP32 L-BFGS main sprint followed by a verified FP64 final exact polish directly in device memory (deterministic zero-atomic reductions, zero-sync L-BFGS scalar slots, same-device bitwise determinism `determinism_ok=true`, zero flips/self-overlaps, exact constraint residuals `<= 0.05°`).
-- **Whole-island Quad-Flow DAG `Quadrify`**: Keeps regular pure-quad islands on the exact `quad_grid.py` integer-grid path and adds a whole-island acyclic Quad-Flow DAG solver for concave and pole-containing pure-quad islands (eliminating `"Different UV vertices occupy the same grid point"` on poled islands while preserving pins, existing user constraints, island area, and zero flips/overlaps), accelerated by `metric.py` run-pack caching and `quad_grid.py` batch UV reads. Partial pole-free quad-strip straightening remains available on mixed-polygon islands.
-- **Upgraded `Circularize` & `Rectify` on holed and concave real meshes**: Unconstrained inner holes relax freely via virtual-hole-cap Tutte embeddings (with automatic intra-island overlap guard) instead of freezing at original UV coordinates, adaptive similarity scaling preserves exact `1e-5` island area (with bounded fallback when hard manual pins prevent exact area rescaling), ear/chord-safe DP corner selection dramatically boosts `Rectify` success rates on organic real meshes, and 3D Viewport sync-select (`use_uv_select_sync=True`, `uv_select_sync_valid=False`) falls back cleanly to selected mesh edges.
-- **Per-island self-overlap-only `Prevent overlaps` solving**: Scopes `Prevent overlaps` strictly to intra-island self-overlaps across Optimize, Circularize, Rectify, Quadrify, and Distribute Edges (ignoring cross-island overlaps so independent islands stay in place before downstream UV packing), tries clean exact-subspace projection first under strict `0`-flip / `0`-self-overlap validation, and starts guarded soft-contact continuation gently (`st=1.0`) with post-convergence exact-subspace polish.
-- **CPU / Reader / Python performance & UI polish**: Rebuilt `uvck_engine` (fused single-pass gradient eliminating `gu[4*nt]` traffic, dead-`sqrt` removal on reciprocal path, reusable contact-pair cache, `RecentTriangles`, `uvck_find_self_overlap_pair`, `uvck_filter_acyclic`, analytic CCD, `SoftMetric` up to `n <= 8192`) and stable-ABI `uvck_reader` (`PyObject_GetBuffer` raw `float[2]`/`double[2]` coordinate fast path + full batch read/write methods + Python fallback for `read_uv_select`), plus narrow-panel 2-row overlay controls in the sidebar.
-- **Collapsible pre-mark Solve Presets drawer & `Distribute Edges` (`uv.uvck_distribute_edges`)**: Default-collapsed **Solve presets** drawer (`Prevent overlaps`, `Fix boundary`, `Use density map`) wired into marking, optimizing, and F9 defaults without changing Pie Menu operator IDs, plus one-shot **Even** / **Geometry** edge chain redistribution followed by safe island relaxation.
-- **Blender 5.3.0 verification**: 49/49 member parity between `blender --command extension build` and `scripts/package.py --require-gpu --require-reader --require-numeric`. Passed 9/9 host tests (`test_v190_host.py` 11 cases covering UI/icon/i18n, poled Quadrify, self-overlap-only `Prevent overlaps`, stepped-border anti-foldback, `Distribute Edges`, free-hole `Circularize`/`Rectify`, ear-safe `Rectify`, 3D sync-select fallback, and pin-locked area fallback), 31-case (62-op) P2 quality gates (`hard_failures=0`, `soft_failures=0`, `0` overlaps/crossings/flips, `27/31` exact-zero mark residuals), 8-run CPU-0 pinned 12-op ABBA+BAAB (`determinism_ok=true`, `7.3209s` total median vs `1.7.62`'s `36.4286s` [`-79.90%`, `4.98x`] and `1.7.65`'s `29.8393s` [`-75.47%`]; `coastal mark` `2.3069s`, `coastal clear` `0.6371s`, `rocks mark` `2.5262s`, `rocks clear` `0.6060s`, `multi mark` `0.4167s`), and isolated `1.7.66 -> 1.9.0` upgrade/F9/CPU+GPU acceptance.
+- **Compact Fused Multi-Dot Gram L-BFGS & 9-slot GPU ring-buffer fix (`compute_86`)**: Replaces the ~52-launch two-loop L-BFGS direction build in `gpu_metric.cu` / `engine_gpu.cpp` / `gpu_driver.hpp` with 4 deterministic zero-atomic fused multi-dot Gram kernels, adds a 9th spare history slot so rejected `sy <= 1e-14` steps never overwrite live history slots, and keeps persistent insertion-sorted border bounds.
+- **Galerkin Aggregation V-Cycle Multigrid Tutte Seed & 2D SAT Overlap Engine**: Upgrades `uvck_tutte_seed` in `engine.cpp` to a compact Galerkin V-cycle multigrid PCG solver (cutting `rocks mark` by `-66.38%` / `2.97x` vs `1.9.0` while reducing `rocks` P95 area distortion by `95.3%`), replaces `std::map` in `uvck_uv_groups` with a flat 2-pass CSR counting sort, accelerates intra-island overlap checks with 2D SAT fast rejection and a compact 32-bit CSR grid, and gates the near-isometric `1e-3` energy floor to large meshes (`nt >= 4096`) to preserve exact small-mesh convergence.
+- **Zero-Dict `mesh_reader.cpp` Capture & In-Memory Trial Pipeline**: Adds zero-dict `capture_fast`, `read_vert_co`, `loop_triangles_indices`, and writable-buffer `write_uv` fast paths in `mesh_reader.cpp`; eliminates redundant BMesh round-trips via in-memory trials, lazy topology caches, pure-triangle array pass-through, 1D `uint64` row-hash pre-filtering for stacked UVs, and dense `int32` LUTs across `core.py`, `metric.py`, `recovery.py`, `safety.py`, `untangle.py`, and `ops.py` while keeping exact `np.linalg.det` / `np.linalg.inv` precision.
+- **Blender 5.3.0 verification**: 49/49 member parity between `blender --command extension build` and `scripts/package.py --require-gpu --require-reader --require-numeric`. Passed all unit suites (`test_safety.py` 18/18, `test_native.py --gpu`, `test_package.py` 10/10, `check_public_tree.py` 83 files), 9/9 Blender 5.3.0 host tests, 31-case (62-op) P2 quality gates vs `1.7.62` (`hard_failures=0`, `soft_failures=0`, `0` overlaps/crossings/flips, `27/31` exact-zero mark residuals), 8-run CPU-0 pinned 12-op ABBA+BAAB vs `1.9.0` (`determinism_ok=true`, `6.8207s -> 3.0681s`, `-55.02%` / `2.22x` vs `1.9.0` and `11.11x` vs `1.7.62`'s `34.0984s` baseline; `coastal mark` `1.0319s`, `coastal clear` `0.3063s`, `rocks mark` `0.7632s`, `rocks clear` `0.3017s`, `multi mark` `0.1877s`, `multi clear` `0.1219s`), and isolated `1.9.0 -> 1.9.1` upgrade/reinstall/F9/CPU+GPU acceptance.
 
 ## Start with an existing UV layout
 
@@ -215,7 +212,7 @@ Rizom-Lab, Blender, or the authors of its dependencies. See
 ## Building from source
 
 Python handles Blender's interface, selection, undo and overlays; C++17 engines
-handle numeric solves. Version 1.9.0 freshly rebuilds all native binaries: the
+handle numeric solves. Version 1.9.1 freshly rebuilds all native binaries: the
 CPU engine (`engine.cpp`), CUDA GPU host and `compute_86` PTX (`engine_gpu.cpp`,
 `gpu_driver.hpp`, `gpu_metric.cu`, `build_gpu.py`), stable-ABI reader
 (`mesh_reader.cpp`), and `numeric_stage` (`numeric_stage.cpp`), supporting
@@ -231,7 +228,7 @@ identity.
 ```sh
 python scripts/build_native.py --build-dir build/native_gpu_reader --gpu --reader --numeric --python-include "$PYTHON_INCLUDE" --python-library "$PYTHON_LIBRARY" --cuda-include "$CUDA_PATH/include" --nvrtc-dir "$CUDA_PATH/bin"
 python tests/test_native.py --engine-dir build/native_gpu_reader/bin/windows-x64 --gpu
-python scripts/package.py --native-dir build/native_gpu_reader/bin/windows-x64 --require-gpu --require-reader --require-numeric --output dist/uv_constraint_kit-1.9.0.zip
+python scripts/package.py --native-dir build/native_gpu_reader/bin/windows-x64 --require-gpu --require-reader --require-numeric --output dist/uv_constraint_kit-1.9.1.zip
 ```
 
 `--reader` requires `--python-include` containing `Python.h` and
@@ -274,9 +271,10 @@ execution is limited to eligible paths and does not guarantee a speedup.
 
 ## Versions
 
-- 1.9.0 is the current release; adds full GPU-resident mixed-precision solving (`compute_86` SM 8.6+ PTX, `-79.90%` / `4.98x` vs `1.7.62`), whole-island Quad-Flow DAG `Quadrify`, upgraded holed/concave `Circularize` & `Rectify` (free inner holes, ear/chord-safe corners, 3D sync-select fallback), per-island self-overlap-only `Prevent overlaps` solving, rebuilt CPU/Reader/numeric binaries, collapsible pre-mark solve presets, and `uv.uvck_distribute_edges`, passing 9/9 host tests (`test_v190_host.py` 11 cases), P2 62-op, ABBA+BAAB, and isolated Blender 5.3.0 upgrade checks.
-- 1.7.66 is the previous milestone introducing P3-E/P3-A/P3-B speedups and `build_native.py --numeric`.
-- 1.7.65 is the previous published tag; its record is at the [v1.7.65 tag](https://github.com/goushi-1/uv-constraint-kit/blob/v1.7.65/release_checks.json).
+- 1.9.1 is the current release; delivers a `2.22x` (`-55.02%`) 12-op speedup over `1.9.0` (`11.11x` vs `1.7.62`) via compact fused multi-dot Gram L-BFGS with 9-slot GPU history protection, Galerkin V-cycle multigrid virtual-hole-cap Tutte seeding, 2D SAT + 32-bit CSR overlap checks, flat counting-sort UV grouping, zero-dict `mesh_reader` capture, and in-memory trial solving, passing 9/9 host tests, P2 62-op (`0` hard/soft failures), 8-run ABBA+BAAB (`determinism_ok=true`), and isolated Blender 5.3.0 `1.9.0 -> 1.9.1` upgrade checks.
+- 1.9.0 is the previous published release; its record is at the [v1.9.0 tag](https://github.com/goushi-1/uv-constraint-kit/blob/v1.9.0/release_checks.json).
+- 1.7.66 is the earlier milestone introducing P3-E/P3-A/P3-B speedups and `build_native.py --numeric`.
+- 1.7.65 is an earlier published tag; its record is at the [v1.7.65 tag](https://github.com/goushi-1/uv-constraint-kit/blob/v1.7.65/release_checks.json).
 - Earlier results are recorded separately in [validation](docs/VALIDATION.md).
 
 ## License
